@@ -114,6 +114,27 @@ class FreshPaperInputTests(unittest.TestCase):
     def test_tax_refund_acceptance_binds_the_exact_core_candidate_without_changing_template(self):
         self.check_core_candidate('tax')
 
+    def test_military_candidate_disables_automatic_core_supply_only_in_the_new_runtime(self):
+        original = 'army:\n  auto-supply-in-territory: true\n  consumption: 2\n'
+        config = self.write('plugins/StarCore/config.yml', original)
+        self.check_core_candidate('military')
+        self.assertEqual(config.read_text(), original)
+        self.assertEqual((self.runtime / 'plugins/StarCore/config.yml').read_text(),
+                         original.replace('auto-supply-in-territory: true',
+                                          'auto-supply-in-territory: false'))
+        proof = prepare.read_json(self.runtime / 'PREPARATION.json')
+        self.assertEqual(proof['configurationSha256']['plugins/StarCore/config.yml'],
+                         prepare.sha(self.runtime / 'plugins/StarCore/config.yml'))
+
+    def test_military_rejects_missing_or_ambiguous_auto_supply_configuration(self):
+        self.args.suite = 'military'
+        self.write('plugins/StarWorld/logistics.yml', 'blocks-per-period: 128\n')
+        for contents in ('army: {}\n', 'army:\n  auto-supply-in-territory: true\n  auto-supply-in-territory: false\n'):
+            self.write('plugins/StarCore/config.yml', contents)
+            with self.assertRaisesRegex(ValueError, 'one army auto-supply'):
+                prepare.prepare(self.args)
+            self.assertFalse(self.runtime.exists())
+
     def check_core_candidate(self, suite):
         self.args.suite = suite
         self.write('plugins/StarWorld/logistics.yml', 'blocks-per-period: 128\n')

@@ -86,16 +86,26 @@ def candidate_patches(root: Path, upstream: dict, label: str) -> dict[str, bytes
     settlement = read_json(regular_file(folder / "verification.json", root), "settlement candidate")
     transit_path = folder / "transit-verification.json"
     transit = read_json(regular_file(transit_path, root), "transit candidate") if transit_path.exists() else None
+    military_path = folder / "military-verification.json"
+    military = read_json(regular_file(military_path, root), "military candidate") if military_path.exists() else None
+    is_military = military is not None and upstream.get("commit") == military.get("commit")
     is_transit = transit is not None and upstream.get("commit") == transit.get("commit")
-    expected = transit if is_transit else settlement
-    require(label != "transit" or is_transit, "Transit acceptance requires the transit candidate")
+    expected = military if is_military else transit if is_transit else settlement
+    require(label != "transit" or is_transit or is_military, "Transit acceptance requires the transit candidate or its verified successor")
+    require(label != "military" or is_military, "Military acceptance requires the military candidate")
     for key in ("base", "commit", "patch_sha256", "artifact_sha256"):
         require(upstream.get(key) == expected.get(key), f"{label} upstream {key} differs")
     patches = {"0001-atomic-settlements-and-refunds.patch": settlement}
-    if is_transit:
-        require(upstream.get("parent") == transit.get("parent") == settlement.get("commit") and
+    if is_transit or is_military:
+        require(transit is not None and transit.get("parent") == settlement.get("commit") and
                 transit.get("base") == settlement.get("base"), "Transit candidate parent chain differs")
         patches["0002-versioned-transit-permissions.patch"] = transit
+    if is_military:
+        require(upstream.get("parent") == military.get("parent") == transit.get("commit") and
+                military.get("base") == settlement.get("base"), "Military candidate parent chain differs")
+        patches["0003-receipted-military-supplies.patch"] = military
+    elif is_transit:
+        require(upstream.get("parent") == transit.get("parent"), "Transit runtime parent differs")
     result = {}
     for name, provenance in patches.items():
         data = regular_file(folder / name, root)
@@ -248,6 +258,7 @@ def main() -> int:
     parser.add_argument("--corridor-dir", type=Path, help="Required from 1.7: physical road/water blockage and restart acceptance")
     parser.add_argument("--refund-dir", type=Path, help="Required from 1.8: bilateral refunds, insolvency and replay over three Paper starts")
     parser.add_argument("--transit-dir", type=Path, help="Required from 1.10: third-country permission, atomic toll settlement, revocation and recovery")
+    parser.add_argument("--military-dir", type=Path, help="Required from 1.11: real army/siege supplies, route and war interruption, cancellation and restart replay")
     parser.add_argument("--tax-dir", type=Path, help="Required from 1.9: frozen tariff consent, full reversal and goods-only delivery statistics")
     parser.add_argument("--works-dir", type=Path, help="Required for 1.0: public works under three consecutive starts")
     parser.add_argument("--civic-dir", type=Path, help="Required for 1.0: real SenLuo integrations and civic needs, including the original fifteen stages")
@@ -373,6 +384,9 @@ def main() -> int:
     if release_version >= (1, 10, 0):
         require(args.transit_dir is not None, "1.10 delivery requires --transit-dir")
         run_inputs.append(("transit", args.transit_dir, "tools/paper-client/transit-acceptance.cjs"))
+    if release_version >= (1, 11, 0):
+        require(args.military_dir is not None, "1.11 delivery requires --military-dir")
+        run_inputs.append(("military", args.military_dir, "tools/paper-client/military-acceptance.cjs"))
     if release_version >= (1, 9, 0):
         require(args.tax_dir is not None, "1.9 delivery requires --tax-dir")
         run_inputs.append(("tax", args.tax_dir, "tools/paper-client/tax-acceptance.cjs"))
@@ -405,6 +419,7 @@ def main() -> int:
         "corridor": {f"client-run-{run}-{player}.log" for run in (1, 2) for player in ("a", "b")},
         "refund": {f"client-run-{run}-{player}.log" for run in (1, 2, 3) for player in ("a", "b")},
         "transit": {f"client-run-{run}-{player}.log" for run in (1, 2, 3) for player in ("a", "b", "c")},
+        "military": {f"client-run-{run}-{player}.log" for run in (1, 2, 3) for player in ("a", "b", "c")},
         "tax": {f"client-run-{run}-{player}.log" for run in (1, 2, 3) for player in ("a", "b")},
         "works": {f"client-run-{run}-{slot}.log" for run in (1, 2, 3) for slot in range(3)},
         "civic": {"client-run-1.log", "client-run-listener-1.log", "client-run-2.log"},
@@ -434,7 +449,7 @@ def main() -> int:
             preparation_hash = sha256(preparation_data)
             add(f"runtime/{label}/{preparation_name}", preparation_data)
         else:
-            require(label not in {"upgrade", "market-upgrade", "senluo", "disaster", "civic", "works", "corridor", "refund", "tax", "transit"}, f"{label} run lacks its source/preparation provenance")
+            require(label not in {"upgrade", "market-upgrade", "senluo", "disaster", "civic", "works", "corridor", "refund", "tax", "transit", "military"}, f"{label} run lacks its source/preparation provenance")
         if release_version >= (1, 0, 0):
             require(evidence.get("version", version) == version and evidence.get("targetVersion", version) == version,
                     f"{label} run declares another product version")
@@ -493,8 +508,8 @@ def main() -> int:
                         preparation_proof.get("targetPluginSha256") == plugin_hash and
                         preparation_proof.get("fixtureSha256") == plugin_jars.get("StarWorldFixture.jar"),
                         "Corridor preparation, runner or artifact fingerprint differs")
-            if label in {"refund", "tax", "transit"}:
-                expected_suite = "real-paper-third-country-transit" if label == "transit" else f"real-paper-market-{label}"
+            if label in {"refund", "tax", "transit", "military"}:
+                expected_suite = {"transit": "real-paper-third-country-transit", "military": "real-paper-physical-military-supplies"}.get(label, f"real-paper-market-{label}")
                 require(evidence.get("suite") == expected_suite and
                         evidence.get("runnerSha256") == sha256(script) and
                         evidence.get("acceptanceHelperSha256") == shared_launcher_hash and
@@ -561,7 +576,7 @@ def main() -> int:
         required_logs = {"paper-run-1.log", "paper-run-2.log"} | expected_clients[label]
         if label == "storage" and release_version < (1, 6, 0):
             required_logs = {"paper-run-1.log"} | expected_clients[label]
-        if label in {"operations", "works", "refund", "tax", "transit"} or (label == "progression" and release_version >= (1, 5, 0)):
+        if label in {"operations", "works", "refund", "tax", "transit", "military"} or (label == "progression" and release_version >= (1, 5, 0)):
             required_logs.add("paper-run-3.log")
         require(required_logs.issubset(names), f"{label} run lacks required server/client transcripts: {sorted(required_logs - names)}")
         for file in transcripts:

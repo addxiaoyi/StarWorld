@@ -14,7 +14,7 @@ import java.util.function.Function;
 /** One connection, serialized transactions. This database contains ONLY StarWorld extension state. */
 public final class WorldStore implements AutoCloseable {
     public static final int MAX_CITY_REGIONS = 128;
-    private static final int SCHEMA_VERSION = 3;
+    private static final int SCHEMA_VERSION = 4;
 
     private final Connection connection;
     private final long stockLimit;
@@ -38,12 +38,16 @@ public final class WorldStore implements AutoCloseable {
         tx(c -> {
             execute("CREATE TABLE IF NOT EXISTS city_state (id TEXT PRIMARY KEY,nation TEXT NOT NULL,name TEXT NOT NULL,civilization TEXT NOT NULL DEFAULT 'agrarian',last_period INTEGER NOT NULL DEFAULT -1,last_report TEXT NOT NULL DEFAULT '',event_type TEXT,event_start INTEGER,event_end INTEGER,aftermath_end INTEGER)");
             execute("CREATE TABLE IF NOT EXISTS stock (city TEXT NOT NULL REFERENCES city_state(id),item TEXT NOT NULL,amount INTEGER NOT NULL CHECK(amount>=0),PRIMARY KEY(city,item))");
+            execute("CREATE TABLE IF NOT EXISTS stock_provenance (id INTEGER PRIMARY KEY AUTOINCREMENT,city TEXT NOT NULL REFERENCES city_state(id),item TEXT NOT NULL,source_order TEXT,source_side TEXT NOT NULL,event_id TEXT,event_side TEXT,remaining INTEGER NOT NULL CHECK(remaining>=0),created_period INTEGER NOT NULL)");
+            execute("CREATE INDEX IF NOT EXISTS stock_provenance_fifo ON stock_provenance(city,item,id)");
+            execute("CREATE UNIQUE INDEX IF NOT EXISTS stock_provenance_event ON stock_provenance(city,item,event_id,event_side) WHERE event_id IS NOT NULL");
             execute("CREATE TABLE IF NOT EXISTS region (id TEXT PRIMARY KEY,terrain TEXT NOT NULL,last_regen INTEGER NOT NULL DEFAULT -1)");
             execute("CREATE TABLE IF NOT EXISTS nation_state (id TEXT PRIMARY KEY,civilization TEXT NOT NULL DEFAULT 'agrarian',changed_period INTEGER NOT NULL DEFAULT -1000000)");
             execute("CREATE TABLE IF NOT EXISTS reserve (region TEXT NOT NULL REFERENCES region(id),resource TEXT NOT NULL,amount INTEGER NOT NULL CHECK(amount>=0),PRIMARY KEY(region,resource))");
             execute("CREATE TABLE IF NOT EXISTS building (id TEXT PRIMARY KEY,city TEXT NOT NULL REFERENCES city_state(id),nation TEXT NOT NULL,type TEXT NOT NULL,world TEXT NOT NULL,world_name TEXT NOT NULL,x INTEGER,y INTEGER,z INTEGER,level INTEGER NOT NULL DEFAULT 1,UNIQUE(world,x,y,z))");
             execute("CREATE TABLE IF NOT EXISTS settlement (city TEXT NOT NULL REFERENCES city_state(id),period INTEGER NOT NULL,report TEXT NOT NULL,PRIMARY KEY(city,period))");
             execute("CREATE TABLE IF NOT EXISTS transfer (id TEXT PRIMARY KEY,player TEXT NOT NULL,city TEXT NOT NULL REFERENCES city_state(id),direction TEXT NOT NULL,item TEXT NOT NULL,amount INTEGER NOT NULL CHECK(amount>0),state TEXT NOT NULL,created INTEGER NOT NULL,decision TEXT)");
+            execute("CREATE TABLE IF NOT EXISTS transfer_source (transfer TEXT NOT NULL REFERENCES transfer(id),ordinal INTEGER NOT NULL,source_order TEXT,item_count INTEGER NOT NULL CHECK(item_count>0),PRIMARY KEY(transfer,ordinal))");
             execute("CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL)");
             execute("CREATE INDEX IF NOT EXISTS building_city ON building(city)");
             execute("CREATE INDEX IF NOT EXISTS building_city_nation ON building(city,nation,id)");
@@ -57,6 +61,7 @@ public final class WorldStore implements AutoCloseable {
                 execute("INSERT OR IGNORE INTO city_region(city,nation,region,world_name) SELECT city,nation,world||':'||(x >> 4)||':'||(z >> 4),world_name FROM building");
                 execute("PRAGMA user_version="+SCHEMA_VERSION);
             }
+            reconcileStockProvenance();
             return null;
         });
     }
@@ -97,8 +102,86 @@ public final class WorldStore implements AutoCloseable {
     }
     public synchronized void stock(UUID city,String item,long amount) throws SQLException {
         if(amount<0) throw new SQLException("Negative stock: "+item);
-        if(amount>cityCapacity(city)&&amount>query("SELECT amount FROM stock WHERE city=? AND item=?",r->r.getLong(1),city,item).stream().findFirst().orElse(0L))throw new SQLException("城市仓库容量不足: "+item);
+        long current=query("SELECT amount FROM stock WHERE city=? AND item=?",r->r.getLong(1),city,item).stream().findFirst().orElse(0L);
+        if(amount>cityCapacity(city)&&amount>current)throw new SQLException("城市仓库容量不足: "+item);
+        if(amount<current)consumeStockProvenance(city,item,current-amount);
+        else if(amount>current)addStockProvenance(city,item,null,amount-current,"UNATTRIBUTED",-1);
+        writeStock(city,item,amount);
+    }
+    public record StockSource(UUID sourceOrderId,long itemCount) {
+        public StockSource { if(itemCount<1)throw new IllegalArgumentException("Invalid stock source amount"); }
+    }
+    /** Credits route cargo as a durable city-stock lot in the enclosing route transaction. */
+    public synchronized void creditRouteStock(UUID city,String item,long amount,UUID order,String side,long period) throws SQLException {
+        if(amount<1||period<0||!(side.equals("OFFERED")||side.equals("REQUESTED")))throw new IllegalArgumentException("Invalid route stock provenance");
+        List<Long> previous=query("SELECT remaining FROM stock_provenance WHERE city=? AND item=? AND event_id=? AND event_side=?",r->r.getLong(1),city,item,order,side);
+        if(!previous.isEmpty()) {
+            long original=query("SELECT COALESCE(SUM(amount),0) FROM logistics_cargo WHERE order_id=? AND side=? AND item=?",r->r.getLong(1),order,side,item).getFirst();
+            if(original!=amount)throw new SQLException("Conflicting route stock provenance: "+order);
+            return;
+        }
+        long current=query("SELECT amount FROM stock WHERE city=? AND item=?",r->r.getLong(1),city,item).stream().findFirst().orElse(0L);
+        long credited=Math.addExact(current,amount);
+        if(credited>cityCapacity(city))throw new SQLException("城市仓库容量不足: "+item);
+        writeStock(city,item,credited);
+        addStockProvenance(city,item,order,amount,side,period,order,side);
+    }
+    /** Debits city stock and returns the durable route lots assigned to the withdrawal. */
+    public synchronized List<StockSource> withdrawStock(UUID city,String item,long amount) throws SQLException {
+        if(amount<1)throw new IllegalArgumentException("Invalid stock withdrawal");
+        long current=query("SELECT amount FROM stock WHERE city=? AND item=?",r->r.getLong(1),city,item).stream().findFirst().orElse(0L);
+        if(current<amount)throw new IllegalArgumentException("城市实物库存不足: "+item);
+        List<StockSource> sources=consumeStockProvenance(city,item,amount);
+        writeStock(city,item,current-amount);
+        return sources;
+    }
+    /** Restores an earlier withdrawal with its original World route identities. */
+    public synchronized void restoreStockSources(UUID city,String item,List<StockSource> sources) throws SQLException {
+        long amount=0;
+        for(StockSource source:sources)amount=Math.addExact(amount,source.itemCount());
+        if(amount<1)throw new IllegalArgumentException("Invalid stock source restoration");
+        long current=query("SELECT amount FROM stock WHERE city=? AND item=?",r->r.getLong(1),city,item).stream().findFirst().orElse(0L);
+        writeStock(city,item,Math.addExact(current,amount));
+        for(StockSource source:sources)addStockProvenance(city,item,source.sourceOrderId(),source.itemCount(),"RESTORE",-1,null,null);
+    }
+    private List<StockSource> consumeStockProvenance(UUID city,String item,long amount) throws SQLException {
+        if(amount<1)return List.of();
+        LinkedHashMap<UUID,Long> consumed=new LinkedHashMap<>();
+        List<Object[]> rows=query("SELECT id,source_order,remaining FROM stock_provenance WHERE city=? AND item=? AND remaining>0 ORDER BY id",r->new Object[]{r.getLong("id"),r.getString("source_order"),r.getLong("remaining")},city,item);
+        long remaining=amount;
+        for(Object[] row:rows) {
+            if(remaining==0)break;
+            long take=Math.min(remaining,(long)row[2]);
+            execute("UPDATE stock_provenance SET remaining=remaining-? WHERE id=?",take,row[0]);
+            String sourceOrder=(String)row[1];
+            UUID source=sourceOrder==null?null:UUID.fromString(sourceOrder);
+            consumed.merge(source,take,Math::addExact);
+            remaining-=take;
+        }
+        if(remaining>0)consumed.merge(null,remaining,Math::addExact);
+        return consumed.entrySet().stream().map(entry->new StockSource(entry.getKey(),entry.getValue())).toList();
+    }
+    private void writeStock(UUID city,String item,long amount) throws SQLException {
         execute("INSERT INTO stock(city,item,amount) VALUES(?,?,?) ON CONFLICT(city,item) DO UPDATE SET amount=excluded.amount",city,item,amount);
+    }
+    private void addStockProvenance(UUID city,String item,UUID order,long amount,String side,long period) throws SQLException {
+        if(amount<1)return;
+        addStockProvenance(city,item,order,amount,side,period,null,null);
+    }
+    private void addStockProvenance(UUID city,String item,UUID order,long amount,String side,long period,UUID eventId,String eventSide) throws SQLException {
+        if(amount<1)return;
+        execute("INSERT INTO stock_provenance(city,item,source_order,source_side,event_id,event_side,remaining,created_period) VALUES(?,?,?,?,?,?,?,?)",city,item,order,side,eventId,eventSide,amount,period);
+    }
+    private void reconcileStockProvenance() throws SQLException {
+        for(Object[] row:query("SELECT s.city,s.item,s.amount,COALESCE(SUM(p.remaining),0) AS tracked FROM stock s JOIN stock_provenance p ON p.city=s.city AND p.item=s.item GROUP BY s.city,s.item HAVING COALESCE(SUM(p.remaining),0)>s.amount",r->new Object[]{UUID.fromString(r.getString("city")),r.getString("item"),r.getLong("amount")})) {
+            UUID city=(UUID)row[0];
+            String item=(String)row[1];
+            long amount=(long)row[2];
+            execute("UPDATE stock_provenance SET remaining=0 WHERE city=? AND item=?",city,item);
+            addStockProvenance(city,item,null,amount,"UNATTRIBUTED",-1);
+        }
+        for(Object[] row:query("SELECT s.city,s.item,s.amount-COALESCE(SUM(p.remaining),0) AS missing FROM stock s LEFT JOIN stock_provenance p ON p.city=s.city AND p.item=s.item GROUP BY s.city,s.item HAVING missing>0",r->new Object[]{UUID.fromString(r.getString("city")),r.getString("item"),r.getLong("missing")}))
+            addStockProvenance((UUID)row[0],(String)row[1],null,(long)row[2],"UNATTRIBUTED",-1);
     }
     public synchronized long cityCapacity(UUID city)throws SQLException{return Math.min(stockLimit,query("SELECT limit_per_item FROM city_capacity WHERE city=?",r->r.getLong(1),city).stream().findFirst().orElse(stockLimit));}
     public synchronized void cityCapacity(UUID city,long limit)throws SQLException{if(limit<64||limit>stockLimit)throw new IllegalArgumentException("Invalid city capacity");execute("INSERT INTO city_capacity(city,limit_per_item) VALUES(?,?) ON CONFLICT(city) DO UPDATE SET limit_per_item=excluded.limit_per_item",city,limit);}
@@ -201,10 +284,15 @@ public final class WorldStore implements AutoCloseable {
         return tx(s->{
             if(!query("SELECT id FROM transfer WHERE player=? AND state='PREPARED'",r->r.getString(1),player).isEmpty()) throw new IllegalArgumentException("存在未核对的物品操作，请联系管理员");
             long current=stock(city).getOrDefault(item,0L);
-            if(direction.equals("WITHDRAW")) { if(current<amount) throw new IllegalArgumentException("库存不足"); stock(city,item,current-amount); }
+            if(direction.equals("WITHDRAW")) { if(current<amount) throw new IllegalArgumentException("库存不足"); }
             else if(current+amount>cityCapacity(city)) throw new IllegalArgumentException("仓库容量不足");
             Transfer t=new Transfer(UUID.randomUUID(),player,city,direction,item,amount,"PREPARED");
             execute("INSERT INTO transfer(id,player,city,direction,item,amount,state,created) VALUES(?,?,?,?,?,?,?,?)",t.id(),player,city,direction,item,amount,t.state(),System.currentTimeMillis());
+            if(direction.equals("WITHDRAW")) {
+                int ordinal=0;
+                for(StockSource source:withdrawStock(city,item,amount))
+                    execute("INSERT INTO transfer_source(transfer,ordinal,source_order,item_count) VALUES(?,?,?,?)",t.id(),ordinal++,source.sourceOrderId(),source.itemCount());
+            }
             return t;
         });
     }
@@ -230,8 +318,9 @@ public final class WorldStore implements AutoCloseable {
     public synchronized void audit(String actor,String action) throws SQLException { execute("INSERT INTO audit(at,actor,action) VALUES(?,?,?)",System.currentTimeMillis(),actor,action); }
     /** A journaled refund restores existing goods even if capacity fell while they were reserved. */
     private void restoreTransferCredit(Transfer t)throws SQLException{
-        long amount=Math.addExact(stock(t.cityId()).getOrDefault(t.item(),0L),t.amount());
-        execute("INSERT INTO stock(city,item,amount) VALUES(?,?,?) ON CONFLICT(city,item) DO UPDATE SET amount=excluded.amount",t.cityId(),t.item(),amount);
+        List<StockSource> sources=query("SELECT source_order,item_count FROM transfer_source WHERE transfer=? ORDER BY ordinal",r->new StockSource(r.getString("source_order")==null?null:UUID.fromString(r.getString("source_order")),r.getLong("item_count")),t.id());
+        if(sources.isEmpty())sources=List.of(new StockSource(null,t.amount()));
+        restoreStockSources(t.cityId(),t.item(),sources);
     }
     public synchronized int schemaVersion() throws SQLException { return query("PRAGMA user_version",r->r.getInt(1)).getFirst(); }
     /**

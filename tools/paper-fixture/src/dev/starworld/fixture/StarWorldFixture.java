@@ -27,6 +27,7 @@ public final class StarWorldFixture extends JavaPlugin implements CommandExecuto
     private final AtomicBoolean storageSaturationRunning = new AtomicBoolean();
     private final ExpansionFixture expansion = new ExpansionFixture(this);
     private final PublicWorksFixture works = new PublicWorksFixture(this);
+    private final MilitaryFixture military = new MilitaryFixture(this);
 
     @Override public void onEnable() {
         Objects.requireNonNull(getCommand("swfixture")).setExecutor(this);
@@ -41,6 +42,7 @@ public final class StarWorldFixture extends JavaPlugin implements CommandExecuto
         try {
             if (args.length>0 && args[0].startsWith("exp-")) return expansion.execute(args);
             if (args.length>0 && args[0].startsWith("works-")) return works.execute(args);
+            if (args.length>0 && args[0].startsWith("mil-")) return military.execute(args);
             if (args.length>0 && (args[0].startsWith("survey-") || args[0].equals("storage-saturation"))) return survey(args);
             if (args.length != 2) throw new IllegalArgumentException("swfixture <setup|register|verify|unclaim|reclaim|seed|inventory> <connected-player>");
             Player player = Bukkit.getPlayerExact(args[1]);

@@ -1,5 +1,7 @@
 # StarWorld 1.10.0 第三国过境验收
 
+提交de12397的[CI #61](https://github.com/addxiaoyi/StarWorld/actions/runs/45628919500)成功，日志确认566项Java、81项Python、26项Node全部通过，见[CI索引](evidence/ci/1.10.0-20261125.json)。
+
 2026-11-25，第三国精确通道许可、版本撤销、原子通行费及完整退款通过增量验收。同一JAR通过54个真实Paper阶段、11次正常启动/停服。战场补给、上游生产归因、Folia及长期灾备等[后续扩展](development-plan.md)继续实施，本轮未生成完整发行ZIP。
 
 | 验证 | 结果 | 证据 |

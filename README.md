@@ -1,6 +1,10 @@
 # StarWorld
 
-持续演化的 Minecraft 文明世界。独立 Maven/Paper 插件，复用 **StarCore 的国家、城市、领土、科技、政策、繁荣、天气、时代和资源服务**，保存自己的地理产业、城市发展、交通、文化与生活状态，不创建第二套国家核心。当前源代码版本为 **1.10.0**，第三国过境许可、原子通行费、撤销暂停和退款已通过三国实服验收；1.8双方确认退款、1.7有限道路和水路通道、1.6地区地图、1.5分批市场的对应证据已归档。后续扩展按[开发计划](docs/development-plan.md)持续实施。
+人口与公共服务已接入实际城市结算：`/sw society` 查看居民、就业、住房、粮食、服务和诉求；住宅／诊所、真实生活服务、税负及战争影响城市迁移和后续生产。配置、数值与运行语义见[人口与公共设施](docs/society.md)。
+
+城市仓储可通过Supply的 `/supply world-deliver` 交付既有采购单。World将实际扣库与完整交货收据一同提交，同一交货编号继续原请求；Supply承接采购托管、付款、运输与前线消费。公开协议与两端分工见[城市仓储交货](docs/supply-handoff.md)。
+
+持续演化的 Minecraft 文明世界。独立 Maven/Paper 插件，复用 **StarCore 的国家、城市、领土、科技、政策、繁荣、天气、时代和资源服务**，保存自己的地理产业、城市发展、交通、文化与生活状态，不创建第二套国家核心。当前源代码版本为 **1.11.0 开发中**，战场与围城实物补给正在验证。1.10 的第三国过境许可、原子通行费、撤销暂停和退款已通过三国实服验收；1.8双方确认退款、1.7有限道路和水路通道、1.6地区地图、1.5分批市场的对应证据已归档。后续扩展按[开发计划](docs/development-plan.md)持续实施。
 
 **开发分支：** [`codex/complete-development-stages`](https://github.com/addxiaoyi/StarWorld/tree/codex/complete-development-stages)，对应[草稿PR #2](https://github.com/addxiaoyi/StarWorld/pull/2)。当前状态见[开发计划](docs/development-plan.md)和[测试记录](docs/test-results.md)，已完成的历史发行见[1.4交接说明](docs/handoff-1.4.0.md)。
 
@@ -23,7 +27,7 @@ python -m unittest discover -s tools -p "test_*.py" -v
 npm --prefix tools/paper-client test
 ```
 
-产物为 `target/starworld-1.10.0.jar` 和 `target/starworld-1.10.0-sources.jar`。完整验证证据包和发行 ZIP 只在全部运行套件绑定同一JAR后生成；只安装主插件 JAR，源码包和 `original-*` 不是运行插件。
+产物为 `target/starworld-1.11.0.jar` 和 `target/starworld-1.11.0-sources.jar`。完整验证证据包和发行 ZIP 只在全部运行套件绑定同一JAR后生成；只安装主插件 JAR，源码包和 `original-*` 不是运行插件。
 
 1. 正常关服，备份整个 `plugins/StarWorld/`。升级时保留数据库和持久配置 ID。
 2. 放置插件 JAR，使用 Paper 1.21.11 和审计兼容的 StarCore 启动。
@@ -85,6 +89,8 @@ npm --prefix tools/paper-client test
 /sw nation-development
 /sw national-specialty <agriculture|industry|commerce|military|culture>
 /sw node|route|trade|demand help
+/sw supply draft <路线UUID> <army|siege> <目标UUID> <每批点数> <最多批数> <间隔周期> <核心补给线UUID>
+/sw supply confirm|cancel|show <计划UUID> · list [页码] · target <army|siege> <目标UUID>
 /sw profession <chef|brewer|artisan|musician>
 /sw feast <community|cookery|tavern>
 /sw decoration <register|list|remove UUID>
@@ -119,6 +125,7 @@ npm --prefix tools/paper-client test
 | [definitions.yml](src/main/resources/definitions.yml) | 六地形、基础文明、产业、事件 |
 | [evolution.yml](src/main/resources/evolution.yml) | 加法式设施/配方/文明/事件，规划、专长和条件 |
 | [logistics.yml](src/main/resources/logistics.yml) | 节点、成本、容量、运输和批量限制 |
+| [military.yml](src/main/resources/military.yml) | 战场/围城逐批实物预算、批次和循环限额；需要[Core公开回执候选](upstream/starcore/README.md) |
 | [exports.yml](src/main/resources/exports.yml) | 国家资源出口契约及有效设施要求 |
 | [life.yml示例](examples/life.yml) | 首次由完整默认值生成；职业、宴会、家具、乐器、限额及效果 |
 | [market.yml示例](examples/market.yml) | 首次生成；实物商品白名单、挂牌与购买数量/价格限制、未完成购买上限、付款批量与挂牌期限 |

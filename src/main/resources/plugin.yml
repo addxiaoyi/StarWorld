@@ -1,11 +1,11 @@
 name: StarWorld
-version: '1.10.0'
+version: '1.11.0'
 main: dev.starworld.StarWorldPlugin
 api-version: '1.21.11'
 description: 动态文明与地区产业扩展
 authors: [addxiaoyi]
 website: https://github.com/addxiaoyi/StarWorld
-softdepend: [StarCore, CraftEngine, KaleidoscopeCookeryPlugin, KaleidoscopeTavernPlugin, KaleidoscopeDecoPlugin, KaleidoscopeMusicPlugin]
+softdepend: [StarCore, StarGenesis, CraftEngine, KaleidoscopeCookeryPlugin, KaleidoscopeTavernPlugin, KaleidoscopeDecoPlugin, KaleidoscopeMusicPlugin]
 commands:
   starworld:
     aliases: [sw]

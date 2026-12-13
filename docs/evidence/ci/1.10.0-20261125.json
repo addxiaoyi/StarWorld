@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "version": "1.10.0",
+  "commit": "de12397e06da837a058de4aba990f4edee4897cc",
+  "repository": "addxiaoyi/StarWorld",
+  "run_id": 45628919500,
+  "run_number": 61,
+  "url": "https://github.com/addxiaoyi/StarWorld/actions/runs/45628919500",
+  "status": "completed",
+  "conclusion": "success",
+  "jobs": [
+    {
+      "id": 139256518977,
+      "name": "verify",
+      "conclusion": "success",
+      "tests": 566
+    },
+    {
+      "id": 139256519866,
+      "name": "Evidence and acceptance tool tests",
+      "conclusion": "success",
+      "python_tests": 81,
+      "node_tests": 26
+    }
+  ],
+  "logs_checked": true,
+  "recorded_at": "2026-11-25T14:07:32.233311+00:00"
+}

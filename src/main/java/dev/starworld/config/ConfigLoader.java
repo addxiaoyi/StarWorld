@@ -15,6 +15,9 @@ public final class ConfigLoader {
     }
     /** Additive expansion definitions preserve every existing administrator override. */
     public static Definitions load(File configFile,File definitionsFile,File expansionFile) throws Exception {
+        return load(configFile,definitionsFile,expansionFile,null);
+    }
+    public static Definitions load(File configFile,File definitionsFile,File expansionFile,File societyFile) throws Exception {
         YamlConfiguration config=read(configFile),data=read(definitionsFile);
         if(expansionFile!=null) {
             YamlConfiguration expansion=read(expansionFile);
@@ -25,6 +28,7 @@ public final class ConfigLoader {
                     if(!data.contains(category+"."+id))data.set(category+"."+id,additions.get(id));
             }
         }
+        if(societyFile!=null){YamlConfiguration society=read(societyFile);ConfigurationSection additions=society.getConfigurationSection("buildings");if(additions!=null)for(String id:additions.getKeys(false))if(!data.contains("buildings."+id))data.set("buildings."+id,additions.get(id));}
         int version=config.getInt("config-version",1);
         if(version>2 || version<1)throw new IllegalArgumentException("Unsupported config-version: "+version);
         if(version==1) {

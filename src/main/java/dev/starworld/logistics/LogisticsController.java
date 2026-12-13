@@ -141,7 +141,31 @@ public final class LogisticsController {
                 load(p, () -> new Context(List.of(service.node(id).orElseThrow(() -> new IllegalArgumentException("未知交通节点"))), List.of(), List.of()), context ->
                         act(p, context, Set.of(), auth -> op.equals("upgrade") ? service.upgradeNode(id, auth) : service.setNodeEnabled(id, op.equals("enable"), auth), n -> p.sendMessage("§a节点已更新 " + n.id() + " Lv" + n.level())));
             }
-            default -> { p.sendMessage("§e/sw node register <road|bridge|port|pass> · list [页码]"); p.sendMessage("§e/sw node upgrade|enable|disable <节点UUID>"); }
+            case "operator" -> {
+                require(args.length == 4, "/sw node operator <节点UUID> <玩家UUID|off>");
+                UUID id = UUID.fromString(args[2]);
+                UUID operator = args[3].equalsIgnoreCase("off") ? null : UUID.fromString(args[3]);
+                load(
+                    p,
+                    () -> new Context(List.of(service.node(id).orElseThrow(() -> new IllegalArgumentException("未知交通节点"))), List.of(), List.of()),
+                    context -> act(p, context, Set.of(), auth -> service.assignMaintenanceOperator(id, operator, auth), node -> p.sendMessage("§a节点维护责任人已更新 " + node.id() + " · " + Objects.toString(node.maintenanceOperator(), "未指定"))));
+            }
+            case "maintenance-history" -> {
+                require(args.length >= 3 && args.length <= 4, "/sw node maintenance-history <节点UUID> [游标]");
+                UUID id = UUID.fromString(args[2]);
+                long cursor = args.length == 4 ? Long.parseLong(args[3]) : 0;
+                load(
+                    p,
+                    () -> new Context(List.of(service.node(id).orElseThrow(() -> new IllegalArgumentException("未知交通节点"))), List.of(), List.of()),
+                    context -> {
+                      require(runtime.manage(p, context.nodes().getFirst().cityId()), "需要该节点所属城市管理权限");
+                      runtime.reply(p, runtime.async(() -> service.history().maintenanceAfter(id, cursor, 10)), page -> {
+                        p.sendMessage("§e节点维护历史 · " + page.authorityDomainId());
+                        page.entries().forEach(entry -> p.sendMessage("§f" + entry.sequence() + " 周期" + entry.period() + " " + entry.sponsorCityId() + " " + (entry.paid() ? "已付款" : "未付款") + " 责任人" + (entry.actor().isBlank() ? "未指定" : entry.actor()) + " 扣料" + entry.costs()));
+                      });
+                    });
+            }
+            default -> { p.sendMessage("§e/sw node register <road|bridge|port|pass> · list [页码]"); p.sendMessage("§e/sw node upgrade|enable|disable <节点UUID>"); p.sendMessage("§e/sw node operator <节点UUID> <玩家UUID|off> · maintenance-history <节点UUID> [游标]"); }
         }
     }
 

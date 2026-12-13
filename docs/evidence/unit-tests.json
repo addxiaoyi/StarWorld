@@ -1,12 +1,12 @@
 {
   "schema": 2,
-  "version": "1.10.0",
-  "recorded_at": "2026-11-25T13:49:17.886006+00:00",
-  "command": "./mvnw -o -B --no-transfer-progress -Dstarworld.testHeap=160m clean verify",
-  "java": "OpenJDK 21.0.10",
-  "artifact_sha256": "962cd4c9b9ef95b9048ccd585e1d50c7d4d0c8eb9fe873651106b169180617da",
+  "version": "1.11.0",
+  "recorded_at": "2026-11-25T14:40:52.442133+00:00",
+  "command": "./mvnw -o -B --no-transfer-progress -Dstarworld.testHeap=160m verify",
+  "java": "/usr/lib/jvm/java-21-openjdk-amd64/bin/java",
+  "artifact_sha256": "fae968c41fe128136040fe1ab00cbef64a95bfdfc6843eda93a5cda04e141adc",
   "totals": {
-    "tests": 566,
+    "tests": 583,
     "failures": 0,
     "errors": 0,
     "skipped": 0
@@ -181,6 +181,13 @@
       "skipped": 0
     },
     {
+      "suite": "dev.starworld.integration.StarCoreMilitarySuppliesTest",
+      "tests": 5,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
       "suite": "dev.starworld.integration.StarCoreTransitPermitsTest",
       "tests": 4,
       "failures": 0,
@@ -342,6 +349,27 @@
       "skipped": 0
     },
     {
+      "suite": "dev.starworld.military.MilitaryDefinitionsTest",
+      "tests": 1,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "suite": "dev.starworld.military.MilitaryServiceTest",
+      "tests": 9,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "suite": "dev.starworld.military.MilitaryStateTest",
+      "tests": 2,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
       "suite": "dev.starworld.persistence.FairDispatchQueueTest",
       "tests": 2,
       "failures": 0,
@@ -477,30 +505,30 @@
   ],
   "coverage": {
     "INSTRUCTION": {
-      "covered": 67093,
-      "missed": 18282
+      "covered": 72580,
+      "missed": 19971
     },
     "BRANCH": {
-      "covered": 4881,
-      "missed": 3127
+      "covered": 5233,
+      "missed": 3428
     },
     "LINE": {
-      "covered": 4463,
-      "missed": 818
+      "covered": 4788,
+      "missed": 888
     },
     "COMPLEXITY": {
-      "covered": 3296,
-      "missed": 3200
+      "covered": 3518,
+      "missed": 3504
     },
     "METHOD": {
-      "covered": 1787,
-      "missed": 626
+      "covered": 1932,
+      "missed": 678
     },
     "CLASS": {
-      "covered": 267,
+      "covered": 294,
       "missed": 16
     }
   },
-  "build_log_sha256": "badd36f89a7c4cb9221a584c8ff2bde6145612cf179f2cf49fe469ce504ac2da",
-  "sources_sha256": "16bc41321963ca47d39445b3fe7149c42a3b628f570837a7d4a1e9371c50099c"
+  "build_log_sha256": "ed6b8fc9ff8ce10d2df272755fbc3d638e734dc5304cc3c559030aa1f6994f3d",
+  "sources_sha256": "6e018f0499289e386eb874aaf33efe636076af4ee31f2d96b2ad794a7de444b9"
 }

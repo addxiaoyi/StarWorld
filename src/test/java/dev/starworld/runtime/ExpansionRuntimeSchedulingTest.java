@@ -38,14 +38,14 @@ class ExpansionRuntimeSchedulingTest {
         }
     }
 
-    @Test void retiredTransportResourceDecorationAndPaymentCallbacksReleaseExpansionTick()throws Exception{
+    @Test void retiredTransportMilitaryResourceDecorationAndPaymentCallbacksReleaseExpansionTick()throws Exception{
         try(Fixture f=new Fixture()){
             List<CompletableFuture<Object>> waiting=new ArrayList<>();
             when(f.runtime.globalFuture(any())).thenAnswer(call->{CompletableFuture<Object> result=new CompletableFuture<>();waiting.add(result);return result;});
-            f.expansion.tick();assertEquals(4,waiting.size());f.expansion.tick();assertEquals(4,waiting.size(),"An active pass must not overlap");
-            for(int i=0;i<4;i++)waiting.get(i).completeExceptionally(new IllegalStateException("scheduler stopped"));
-            f.expansion.tick();assertEquals(8,waiting.size(),"Retired callbacks must release the aggregate pass");
-            for(int i=4;i<8;i++)waiting.get(i).completeExceptionally(new IllegalStateException("scheduler stopped"));
+            f.expansion.tick();assertEquals(5,waiting.size());f.expansion.tick();assertEquals(5,waiting.size(),"An active pass must not overlap");
+            for(int i=0;i<5;i++)waiting.get(i).completeExceptionally(new IllegalStateException("scheduler stopped"));
+            f.expansion.tick();assertEquals(10,waiting.size(),"Retired callbacks must release the aggregate pass");
+            for(int i=5;i<10;i++)waiting.get(i).completeExceptionally(new IllegalStateException("scheduler stopped"));
             verify(f.logger,times(2)).warning(contains("durable work retained"));verifyNoInteractions(f.core);
             assertTrue(f.store.query("SELECT value FROM extension_meta WHERE key='culture-trade-cursor'",row->row.getString(1)).isEmpty());
         }
@@ -55,12 +55,12 @@ class ExpansionRuntimeSchedulingTest {
         try(Fixture f=new Fixture()){
             AtomicInteger calls=new AtomicInteger();List<CompletableFuture<Object>> culture=new ArrayList<>();
             when(f.runtime.globalFuture(any())).thenAnswer(call->{
-                if(calls.incrementAndGet()%5==0){CompletableFuture<Object> result=new CompletableFuture<>();culture.add(result);return result;}
+                if(calls.incrementAndGet()%6==0){CompletableFuture<Object> result=new CompletableFuture<>();culture.add(result);return result;}
                 try{return CompletableFuture.completedFuture(((Callable<?>)call.getArgument(0)).call());}catch(Throwable failure){return CompletableFuture.failedFuture(failure);}
             });
-            f.expansion.tick();assertEquals(5,calls.get());assertEquals(1,culture.size());f.expansion.tick();assertEquals(5,calls.get());
+            f.expansion.tick();assertEquals(6,calls.get());assertEquals(1,culture.size());f.expansion.tick();assertEquals(6,calls.get());
             culture.getFirst().completeExceptionally(new IllegalStateException("scheduler stopped"));
-            f.expansion.tick();assertEquals(10,calls.get());assertEquals(2,culture.size());
+            f.expansion.tick();assertEquals(12,calls.get());assertEquals(2,culture.size());
             culture.getLast().completeExceptionally(new IllegalStateException("scheduler stopped"));
             verify(f.logger,times(2)).warning(contains("durable work retained"));verifyNoInteractions(f.core);
             assertTrue(f.store.query("SELECT value FROM extension_meta WHERE key='culture-trade-cursor'",row->row.getString(1)).isEmpty());

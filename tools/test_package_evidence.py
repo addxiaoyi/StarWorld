@@ -95,6 +95,10 @@ class CandidatePatchTests(unittest.TestCase):
             (self.folder / name).write_text(json.dumps(value))
         (self.folder / "0001-atomic-settlements-and-refunds.patch").write_bytes(b"settlement")
         (self.folder / "0002-versioned-transit-permissions.patch").write_bytes(b"transit")
+        self.military = {"base": "a" * 40, "parent": "d" * 40, "commit": "1" * 40,
+                         "patch_sha256": package.sha256(b"military"), "artifact_sha256": "2" * 64}
+        (self.folder / "military-verification.json").write_text(json.dumps(self.military))
+        (self.folder / "0003-receipted-military-supplies.patch").write_bytes(b"military")
 
     def test_each_financial_suite_accepts_the_complete_transit_chain(self):
         for label in ("refund", "tax", "transit"):
@@ -114,6 +118,19 @@ class CandidatePatchTests(unittest.TestCase):
         (self.folder / "0001-atomic-settlements-and-refunds.patch").write_bytes(b"altered")
         with self.assertRaisesRegex(package.EvidenceError, "upstream patch changed"):
             package.candidate_patches(self.root, self.transit, "transit")
+
+    def test_military_and_financial_suites_require_the_complete_military_patch_chain(self):
+        for label in ("military", "refund", "tax", "transit"):
+            self.assertEqual(len(package.candidate_patches(self.root, self.military, label)), 3)
+        with self.assertRaisesRegex(package.EvidenceError, "requires the military candidate"):
+            package.candidate_patches(self.root, self.transit, "military")
+
+    def test_military_rejects_replaced_parent_or_historical_patch(self):
+        with self.assertRaises(package.EvidenceError):
+            package.candidate_patches(self.root, {**self.military, "parent": "f" * 40}, "military")
+        (self.folder / "0002-versioned-transit-permissions.patch").write_bytes(b"altered")
+        with self.assertRaisesRegex(package.EvidenceError, "upstream patch changed"):
+            package.candidate_patches(self.root, self.military, "military")
 
 
 if __name__ == "__main__":

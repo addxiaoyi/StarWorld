@@ -31,13 +31,21 @@ public interface CoreExtensionPort {
                           Map<String,Long> resourceStock, double prosperity,
                           Set<UUID> warOpponents, Map<UUID,String> diplomacy,
                           List<ProcessingRecipe> processingRecipes, int factoryCount,
-                          Map<String,String> capabilities) {
+                          Map<String,String> capabilities,Map<String,Double> taxRates) {
         public NationSnapshot {
             Objects.requireNonNull(nationId); Objects.requireNonNull(name); Objects.requireNonNull(capturedAt);
             weatherResourceMultipliers=Map.copyOf(weatherResourceMultipliers); technologies=Set.copyOf(technologies);
             technologyModifiers=Map.copyOf(technologyModifiers); policyModifiers=Map.copyOf(policyModifiers);
             resourceStock=Map.copyOf(resourceStock); warOpponents=Set.copyOf(warOpponents); diplomacy=Map.copyOf(diplomacy);
-            processingRecipes=List.copyOf(processingRecipes); capabilities=Map.copyOf(capabilities);
+            processingRecipes=List.copyOf(processingRecipes); capabilities=Map.copyOf(capabilities);taxRates=Map.copyOf(taxRates);
+        }
+        public NationSnapshot(UUID nationId,String name,Instant capturedAt,String weather,
+                Map<String,Double> weatherResourceMultipliers,Epoch epoch,Set<String> technologies,
+                Map<String,Double> technologyModifiers,String policy,Map<String,Double> policyModifiers,
+                Map<String,Long> resourceStock,double prosperity,Set<UUID> warOpponents,Map<UUID,String> diplomacy,
+                List<ProcessingRecipe> processingRecipes,int factoryCount,Map<String,String> capabilities) {
+            this(nationId,name,capturedAt,weather,weatherResourceMultipliers,epoch,technologies,technologyModifiers,
+                    policy,policyModifiers,resourceStock,prosperity,warOpponents,diplomacy,processingRecipes,factoryCount,capabilities,Map.of());
         }
     }
     record ResourceRequest(String transactionId, UUID nationId, Map<String,Long> resources, String description) {

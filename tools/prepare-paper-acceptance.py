@@ -32,6 +32,7 @@ RUNNERS = {
     'refund': 'paper-client/refund-acceptance.cjs',
     'tax': 'paper-client/tax-acceptance.cjs',
     'transit': 'paper-client/transit-acceptance.cjs',
+    'military': 'paper-client/military-acceptance.cjs',
     'lifecycle-logistics': 'paper-client/lifecycle-logistics-acceptance.cjs',
     'civic': 'senluo-fixture/civic-acceptance.cjs',
     'smoke': 'smoke-paper.ps1',
@@ -166,7 +167,7 @@ def prepare(args):
         checked(fixture is not None, 'Gameplay preparation needs --fixture')
         include('plugins/StarCore.jar', getattr(args, 'starcore', None))
         if getattr(args, 'starcore', None):
-            checked(args.suite in ('refund', 'tax', 'transit'), 'Explicit StarCore candidate is only supported by the refund, tax and transit suites')
+            checked(args.suite in ('refund', 'tax', 'transit', 'military'), 'Explicit StarCore candidate is only supported by the refund, tax, transit and military suites')
             checked(getattr(args, 'starcore_provenance', None), 'Explicit StarCore needs --starcore-provenance')
             provenance = read_json(args.starcore_provenance)
             checked(provenance['artifact_sha256'] == sha(files['plugins/StarCore.jar']), 'StarCore provenance hash differs')
@@ -190,11 +191,17 @@ def prepare(args):
                 generated[relative] = data
 
     civic = None
-    if args.suite in ('corridor', 'refund', 'tax', 'transit'):
+    if args.suite in ('corridor', 'refund', 'tax', 'transit', 'military'):
         relative = 'plugins/StarWorld/logistics.yml'
         original = files.pop(relative).read_text(encoding='utf-8') if relative in files else generated[relative].decode()
         adjusted, count = re.subn(r'^blocks-per-period:.*$', 'blocks-per-period: 8', original, flags=re.M)
         checked(count == 1, 'Corridor fixture requires one blocks-per-period setting')
+        generated[relative] = adjusted.encode()
+    if args.suite == 'military':
+        relative = 'plugins/StarCore/config.yml'
+        original = files.pop(relative).read_text(encoding='utf-8')
+        adjusted, count = re.subn(r'^(\s*)auto-supply-in-territory:.*$', r'\1auto-supply-in-territory: false', original, flags=re.M)
+        checked(count == 1, 'Military fixture requires one army auto-supply-in-territory setting')
         generated[relative] = adjusted.encode()
     if args.suite == 'civic':
         civic = read_json(template / 'PREPARATION.json')
@@ -321,7 +328,7 @@ def main():
     for name in ('template', 'runtime', 'jar', 'paper', 'java', 'client-deps'):
         cli.add_argument('--' + name, type=Path, required=True)
     cli.add_argument('--fixture', type=Path)
-    cli.add_argument('--starcore', type=Path, help='Explicit locally verified StarCore candidate for refund/tax/transit acceptance')
+    cli.add_argument('--starcore', type=Path, help='Explicit locally verified StarCore candidate for refund/tax/transit/military acceptance')
     cli.add_argument('--starcore-provenance', type=Path, help='Candidate commit, JAR hash and build verification')
     cli.add_argument('--senluo-fixture', type=Path)
     cli.add_argument('--unit-evidence', type=Path,

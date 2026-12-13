@@ -1,0 +1,63 @@
+# Aggregate residents settle once with each city's real industry period.
+# Existing administrator definitions for an ID take precedence over these additions.
+buildings:
+  residence:
+    name: 居民住宅
+    anchor: WHITE_BED
+    upkeep: {minecraft:oak_planks: 1}
+  clinic:
+    name: 公共诊所
+    anchor: BREWING_STAND
+    upkeep: {minecraft:bread: 1, minecraft:paper: 1}
+population:
+  initial: 24
+  base-housing: 32
+  maximum: 100000
+food:
+  item: minecraft:bread
+  people-per-item: 20
+  people-per-feast: 20
+services:
+  residents-per-point: 24
+  receipt-window-periods: 6
+  delivery-service-limit: 4
+migration:
+  maximum-per-period: 4
+  minimum-advantage: 8
+  commerce-attraction: 10
+satisfaction:
+  base: 25
+  neutral: 50
+  weights: {food: 20, employment: 15, housing: 10, water: 5, health: 5, culture: 5, furniture: 5, transport: 5, security: 5}
+effects:
+  tax-weight: 25
+  tax-weights: {income: 1.0, business: 0.5, tariff: 0.25}
+  war-penalty: 15
+  profile-impact: 2
+  minimum-production: 0.85
+  maximum-production: 1.10
+# A currently running fixed Genesis processor provides industry jobs in its authorized city.
+industry:
+  genesis:
+    enabled: true
+    jobs-per-machine: 4
+    occupation: industry
+# Jobs in buildings with production recipes require an actual completed recipe.
+# Service buildings and housing require a verified anchor and paid upkeep.
+facilities:
+  farm: {occupation: agriculture, jobs: 12}
+  sawmill: {occupation: industry, jobs: 10}
+  workshop: {occupation: industry, jobs: 16}
+  kitchen: {occupation: food, jobs: 8}
+  warehouse: {occupation: logistics, jobs: 6, services: {transport: 0.5}}
+  market: {occupation: commerce, jobs: 10, services: {commerce: 1}}
+  academy: {occupation: knowledge, jobs: 6, services: {culture: 1}}
+  barracks: {occupation: defense, jobs: 8, services: {security: 1}}
+  well: {occupation: services, jobs: 2, services: {water: 1}}
+  residence: {occupation: services, jobs: 2, housing: 40}
+  clinic: {occupation: services, jobs: 6, services: {health: 1}}
+# Public projects contribute only after construction and paid operation.
+public-works:
+  irrigation_network: {water: 2}
+  arsenal_district: {security: 2}
+  cultural_quarter: {culture: 2}

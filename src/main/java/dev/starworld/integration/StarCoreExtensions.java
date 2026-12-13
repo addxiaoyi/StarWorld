@@ -66,10 +66,18 @@ public final class StarCoreExtensions implements CoreExtensionPort {
                 return List.copyOf(result);
             });
             int factories=optionalPart(capabilities,"factories",0,()->collection(call(access.required("module.resource.ProcessingService"),"getFactories",new Class<?>[]{access.idType},id)).size());
+            Map<String,Double> taxRates=optionalPart(capabilities,"taxation",Map.of(),()->{
+                Object service=access.required("module.treasury.TaxationService");Class<?> taxType=access.type("module.treasury.TaxationService$TaxType");Map<String,Double> rates=new TreeMap<>();
+                for(String type:List.of("INCOME_TAX","BUSINESS_TAX","TARIFF")){
+                    Object configured=call(service,"getTaxConfig",new Class<?>[]{access.idType,taxType},id,enumValue(taxType,type));
+                    double rate=configured!=null&&Boolean.TRUE.equals(call(configured,"enabled"))?finite(call(configured,"percentRate"))/100:0;
+                    rates.put(type.equals("INCOME_TAX")?"income":type.equals("BUSINESS_TAX")?"business":"tariff",rate);
+                }return Map.copyOf(rates);
+            });
             optionalPart(capabilities,"resource-transactions",false,()->{access.required("module.resource.NationResourceTransactionService");return true;});
             capabilities.put("prosperity-submit","公开modifyProsperity/addChunkContribution无幂等回执；不自动重放跨库贡献");
             capabilities.put("folia","核心可变模型无跨区域快照契约；仅Paper主线程捕获");
-            return Optional.of(new NationSnapshot(nationId,name,Instant.now(),weather.type,weather.multipliers,epoch,technologies,modifiers,policy,policyModifiers,stock,prosperity,opponents,relations,recipes,factories,capabilities));
+            return Optional.of(new NationSnapshot(nationId,name,Instant.now(),weather.type,weather.multipliers,epoch,technologies,modifiers,policy,policyModifiers,stock,prosperity,opponents,relations,recipes,factories,capabilities,taxRates));
         }catch(ReflectiveOperationException|RuntimeException|LinkageError failure){return Optional.empty();}
     }
     /** Captures authoritative per-world weather on Paper's main thread; nation defaults are not substituted. */

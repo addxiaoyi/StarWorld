@@ -23,6 +23,8 @@ public final class Simulation {
         default double multiplier(Building building)throws SQLException{return 1;}
         /** Additional per-recipe factor; used for narrowly mapped inputs such as world weather. */
         default double recipeMultiplier(Building building,Definitions.Recipe recipe)throws SQLException{return 1;}
+        /** Receives actual output after the recipe's material and reserve debits join this transaction. */
+        default void produced(Building building,Definitions.Recipe recipe,Map<String,Long> output)throws SQLException{}
         default long capacity(String item){return Long.MAX_VALUE;}
         default Map<String,Double> eventWeights(CityView city,long period)throws SQLException{return Map.of();}
         default boolean filterEvents(){return false;}
@@ -82,6 +84,7 @@ public final class Simulation {
                     debit(stock,recipe.inputs(),b.level());
                     output.forEach((k,v)->{stock.merge(k,v,Long::sum);produced.merge(k,v,Long::sum);});
                     if(recipe.reserve()!=null)reserves.compute(recipe.reserve(),(k,v)->v-reserveCost);
+                    hooks.produced(b,recipe,Map.copyOf(output));
                 }
                 for(var e:reserves.entrySet())store.reserve(region.key(),e.getKey(),e.getValue());
             }

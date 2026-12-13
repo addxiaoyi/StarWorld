@@ -21,8 +21,8 @@ public final class StarWorldPlugin extends JavaPlugin {
         }
         WorldStore store=null;
         try{
-            saveDefaultConfig();for(String file:java.util.List.of("definitions.yml","evolution.yml","exports.yml","logistics.yml","climate.yml"))if(!new File(getDataFolder(),file).exists())saveResource(file,false);
-            Definitions definitions=ConfigLoader.load(new File(getDataFolder(),"config.yml"),new File(getDataFolder(),"definitions.yml"),new File(getDataFolder(),"evolution.yml"));reloadConfig();
+            saveDefaultConfig();for(String file:java.util.List.of("definitions.yml","evolution.yml","exports.yml","logistics.yml","climate.yml","society.yml"))if(!new File(getDataFolder(),file).exists())saveResource(file,false);
+            Definitions definitions=ConfigLoader.load(new File(getDataFolder(),"config.yml"),new File(getDataFolder(),"definitions.yml"),new File(getDataFolder(),"evolution.yml"),new File(getDataFolder(),"society.yml"));reloadConfig();
             CustomItems items=new CustomItems(this);items.validate(ConfigLoader.items(definitions));
             CoreBridge core=new StarCoreBridge(this);
             store=new WorldStore(new File(getDataFolder(),"starworld.db").toPath(),definitions.stockLimit());

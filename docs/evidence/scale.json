@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "cities": 1000,
+  "facilities": 2000,
+  "settlements": 3000,
+  "replayedAfterRestart": 1000,
+  "failures": 0,
+  "seedMillis": 148,
+  "settlementMillis": 13429,
+  "pagedQueryMillis": 12,
+  "databaseBytes": 5103616,
+  "scope": "real SQLite and pure production paths; not Paper tick or world load throughput",
+  "version": "1.11.0",
+  "artifact_sha256": "fae968c41fe128136040fe1ab00cbef64a95bfdfc6843eda93a5cda04e141adc",
+  "java": "/usr/lib/jvm/java-21-openjdk-amd64/bin/java",
+  "test_heap": "160m",
+  "maven_heap": "192m",
+  "command": "./mvnw -o -B --no-transfer-progress -Dstarworld.testHeap=160m verify"
+}

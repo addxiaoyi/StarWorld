@@ -1,0 +1,102 @@
+{
+  "schema": 1,
+  "base": "f769e62799e769a18fe51305b545869a17f80cd1",
+  "parent": "bc720cda1c9b113667fc33bc521a7a900b1e5d8d",
+  "commit": "d056b778d1acc50344fa23aae52d213139273aad",
+  "local_branch": "codex/starworld-military-logistics",
+  "patch_sha256": "98222a66217f47c6749caa3f09f51bbbe72784ac460448e4b2c6a7a708dbe393",
+  "artifact_sha256": "734466f36359e1ddeb0aaf0ea2ab7053c6f5d25f5d6c23dfbcdf0a15ff9319bc",
+  "tests": {
+    "tests": 7053,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 21
+  },
+  "skipped": [
+    {
+      "suite": "dev.starcore.starcore.module.nation.MySqlNationStateConflictIntegrationTest",
+      "count": 1
+    },
+    {
+      "suite": "dev.starcore.starcore.foundation.economy.SqlBalanceStorageMySqlIntegrationTest",
+      "count": 1
+    },
+    {
+      "suite": "dev.starcore.starcore.module.treasury.MySqlTreasuryStateIntegrationTest",
+      "count": 2
+    },
+    {
+      "suite": "dev.starcore.starcore.core.database.MySqlCredentialRotationIntegrationTest",
+      "count": 1
+    },
+    {
+      "suite": "dev.starcore.starcore.core.database.MySqlMigrationIntegrationTest",
+      "count": 1
+    },
+    {
+      "suite": "dev.starcore.starcore.module.policy.MySqlPolicyModuleConflictIntegrationTest",
+      "count": 2
+    },
+    {
+      "suite": "dev.starcore.starcore.module.war.WarModuleAuthorityTest",
+      "count": 2
+    },
+    {
+      "suite": "dev.starcore.starcore.core.event.redis.RedisCrossServerServiceTest",
+      "count": 2
+    },
+    {
+      "suite": "dev.starcore.starcore.core.database.MySqlHistoricalV9IntegrationTest",
+      "count": 1
+    },
+    {
+      "suite": "dev.starcore.starcore.module.narrative.engine.NarrativeEngineTest$SessionLifecycle",
+      "count": 7
+    },
+    {
+      "suite": "dev.starcore.starcore.core.database.MySqlConnectionRecoveryIntegrationTest",
+      "count": 1
+    }
+  ],
+  "build_log": "runtime/logs/core-military-verify-r9.log",
+  "build_log_sha256": "fd8c2c7b10a0404d744a7860fc5e1aa8f759e20bbf31fa4f606b7e05dc8b4a45",
+  "command": "./mvnw -o -B --no-transfer-progress -Dspotless.ratchetFrom=HEAD spotless:apply verify",
+  "status": "build-passed-real-paper-pending",
+  "notes": [
+    "Only the isolated candidate was changed; no upstream release or external server replacement.",
+    "Strict owner snapshots refuse automatic backup rollback after corruption.",
+    "Real filesystem tests cover consumed supplies, lost acknowledgement, exact restart replay and quarantined corrupt files.",
+    "Offline CycloneDX SBOM generation skipped; MySQL/Redis and other environmental skips are enumerated.",
+    "Real Paper exposed the existing siege initialization before Treasury; the candidate now declares and requires its Treasury dependency, verified through the actual module graph."
+  ],
+  "candidate_history": [
+    {
+      "commit": "802f7a2ca3ef7898d275a5acd851bac685a5435b",
+      "artifact_sha256": "327b5547e1a9eea162852e2812aff1c13b240e38c5f358417937fe45188e7586",
+      "patch_sha256": "53055ba8bcc45be3774d91b5f7f057f1a51b1bb2663f74b1c034dbf437cf6606",
+      "build_log": "runtime/logs/core-military-verify-r6.log",
+      "build_log_sha256": "77abf76f6bf662864bd5e9ee366769e36ecc7db8eaad2e93e10440ca3d7a28cc",
+      "tests": {
+        "tests": 7050,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 21
+      },
+      "preserved_inputs": "runtime/upstream-history/military-initial-802f7a2"
+    },
+    {
+      "commit": "13a2425d43bc8e2a3e1fae925d928497f5d02786",
+      "artifact_sha256": "449094dd0e51a3f6c2a16b532a34b0afef3fa80ac344a5aa7039d7978a57d7f5",
+      "patch_sha256": "1ac071b893d9cc9be5d66ece57c385b20d61b1f7dc5f412a82ee164855564ed6",
+      "build_log": "runtime/logs/core-military-verify-r7.log",
+      "build_log_sha256": "066ed91e36b2e3f718c9d2d83aa4431d80c8ab46ee80f4483d7360df0adb2af3",
+      "tests": {
+        "tests": 7051,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 21
+      },
+      "preserved_inputs": "runtime/upstream-history/military-before-boot-13a2425"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+military-version: 1
+limits:
+  plans-per-city: 32
+  batch-size: 10
+  maximum-batches: 100
+  maximum-units: 20
+  minimum-interval: 2
+  maximum-interval: 240
+cost-per-unit:
+  army:
+    minecraft:bread: 1
+  siege:
+    minecraft:arrow: 2
+    minecraft:iron_ingot: 1

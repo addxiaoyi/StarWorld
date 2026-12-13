@@ -1,0 +1,3216 @@
+From d056b778d1acc50344fa23aae52d213139273aad Mon Sep 17 00:00:00 2001
+From: Hermes Dev <dev@hermes.local>
+Date: Wed, 25 Nov 2026 14:24:39 +0000
+Subject: [PATCH] feat(army): receipt physical supplies atomically and expose
+ immutable war context
+
+---
+ .../core/persistence/PersistenceService.java  |  15 +
+ .../core/persistence/ReceiptProperties.java   | 113 ++++
+ .../starcore/module/army/ArmyModule.java      |  20 +-
+ .../starcore/module/army/ArmyService.java     | 105 +++
+ .../module/army/MilitarySupplyAuthority.java  |  41 ++
+ .../module/army/MilitarySupplyLedger.java     | 214 +++++++
+ .../module/army/MilitarySupplyService.java    | 139 ++++
+ .../army/MilitarySupplyServiceImpl.java       | 118 ++++
+ .../module/army/siege/SiegeModule.java        |  33 +-
+ .../module/army/siege/SiegeService.java       | 402 ++++++------
+ .../module/army/siege/SiegeServiceImpl.java   | 152 ++++-
+ .../module/army/siege/SiegeStateCodec.java    | 234 +++----
+ .../module/army/siege/model/SiegeUnit.java    |  44 ++
+ .../module/army/storage/ArmyStateCodec.java   |   8 +-
+ .../starcore/war/BattlefieldService.java      |  51 ++
+ .../starcore/war/SupplyContextSnapshot.java   |  70 ++
+ .../persistence/ReceiptPropertiesTest.java    |  93 +++
+ .../army/MilitarySupplyServiceTest.java       | 598 ++++++++++++++++++
+ .../army/siege/SiegeModuleBootTest.java       | 102 +++
+ .../module/war/SupplyContextSnapshotTest.java |  89 +++
+ 20 files changed, 2325 insertions(+), 316 deletions(-)
+ create mode 100644 src/main/java/dev/starcore/starcore/core/persistence/ReceiptProperties.java
+ create mode 100644 src/main/java/dev/starcore/starcore/module/army/MilitarySupplyAuthority.java
+ create mode 100644 src/main/java/dev/starcore/starcore/module/army/MilitarySupplyLedger.java
+ create mode 100644 src/main/java/dev/starcore/starcore/module/army/MilitarySupplyService.java
+ create mode 100644 src/main/java/dev/starcore/starcore/module/army/MilitarySupplyServiceImpl.java
+ create mode 100644 src/main/java/dev/starcore/starcore/war/SupplyContextSnapshot.java
+ create mode 100644 src/test/java/dev/starcore/starcore/core/persistence/ReceiptPropertiesTest.java
+ create mode 100644 src/test/java/dev/starcore/starcore/module/army/MilitarySupplyServiceTest.java
+ create mode 100644 src/test/java/dev/starcore/starcore/module/army/siege/SiegeModuleBootTest.java
+ create mode 100644 src/test/java/dev/starcore/starcore/module/war/SupplyContextSnapshotTest.java
+
+diff --git a/src/main/java/dev/starcore/starcore/core/persistence/PersistenceService.java b/src/main/java/dev/starcore/starcore/core/persistence/PersistenceService.java
+index b43bda2b..1b2fe320 100644
+--- a/src/main/java/dev/starcore/starcore/core/persistence/PersistenceService.java
++++ b/src/main/java/dev/starcore/starcore/core/persistence/PersistenceService.java
+@@ -22,6 +22,7 @@ public class PersistenceService {
+   private final StarCoreScheduler scheduler;
+   private final ConcurrentMap<String, CompletableFuture<Void>> pendingAsyncSaves =
+       new ConcurrentHashMap<>();
++  private final java.util.Set<String> receiptFiles = ConcurrentHashMap.newKeySet();
+
+   // E-053: 用固定 stripes 数量的锁避免 fileLocks 无限增长;按 saveKey hash 取模 分配一把锁
+   private static final int LOCK_STRIPES = 64;
+@@ -80,10 +81,20 @@ public class PersistenceService {
+     return path;
+   }
+
++  /** Opt an owner file into checksummed primary-only reads before its first load or save. */
++  public void enableReceiptProtection(String namespace, String fileName) {
++    receiptFiles.add(saveKey(Objects.requireNonNull(namespace), Objects.requireNonNull(fileName)));
++  }
++
+   public Properties loadProperties(String namespace, String fileName) {
+     Objects.requireNonNull(fileName, "fileName");
+     try {
+       Path file = namespacePath(namespace).resolve(fileName).normalize();
++      if (receiptFiles.contains(saveKey(namespace, fileName))) {
++        synchronized (fileLock(saveKey(namespace, fileName))) {
++          return ReceiptProperties.load(file);
++        }
++      }
+       AtomicFilePersistence.RecoverySource recovery =
+           AtomicFilePersistence.recover(file, this::isValidPropertiesFile);
+       if (recovery == AtomicFilePersistence.RecoverySource.MISSING) {
+@@ -153,6 +164,10 @@ public class PersistenceService {
+     try {
+       synchronized (fileLock(key)) {
+         Path file = namespacePath(namespace).resolve(fileName).normalize();
++        if (receiptFiles.contains(key)) {
++          ReceiptProperties.write(file, properties);
++          return;
++        }
+         AtomicFilePersistence.replace(
+             file,
+             temp -> {
+diff --git a/src/main/java/dev/starcore/starcore/core/persistence/ReceiptProperties.java b/src/main/java/dev/starcore/starcore/core/persistence/ReceiptProperties.java
+new file mode 100644
+index 00000000..e6076b6a
+--- /dev/null
++++ b/src/main/java/dev/starcore/starcore/core/persistence/ReceiptProperties.java
+@@ -0,0 +1,113 @@
++package dev.starcore.starcore.core.persistence;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.HexFormat;
++import java.util.Properties;
++import java.util.TreeSet;
++
++/** Exact owner snapshots: reverting to an older backup can erase a cross-plugin receipt. */
++final class ReceiptProperties {
++  private static final String DIGEST = "__starcore_receipt_snapshot_sha256__";
++  private static final String GUARD = "STARCORE RECEIPTED PROPERTIES 1\n";
++  private static final long MAX_BYTES = 64L * 1024 * 1024;
++
++  private ReceiptProperties() {}
++
++  static Properties load(Path file) throws IOException {
++    Path guard = guard(file);
++    boolean guarded = artifacts(guard);
++    if (guarded
++        && (!Files.isRegularFile(guard)
++            || Files.size(guard) > 128
++            || !Files.readString(guard).equals(GUARD)))
++      throw new IOException("Receipt snapshot guard is incomplete or invalid: " + guard);
++    if (!Files.exists(file)) {
++      if (guarded || artifacts(file))
++        throw new IOException("Receipt snapshot missing; verified recovery required: " + file);
++      return new Properties();
++    }
++    if (!Files.isRegularFile(file) || Files.size(file) > MAX_BYTES)
++      throw new IOException("Receipt snapshot is not a bounded regular file: " + file);
++    Properties properties =
++        new Properties() {
++          @Override
++          public synchronized Object put(Object key, Object value) {
++            if (containsKey(key))
++              throw new IllegalArgumentException("Duplicate receipt snapshot property: " + key);
++            return super.put(key, value);
++          }
++        };
++    try (var input = Files.newInputStream(file)) {
++      properties.load(input);
++    }
++    String expected = (String) properties.remove(DIGEST);
++    if (expected == null) {
++      if (guarded) throw new IOException("Receipt snapshot checksum missing: " + file);
++      // A pre-receipt legacy file may be adopted exactly once, without backup recovery.
++    } else if (!expected.equals(digest(properties))) {
++      throw new IOException("Receipt snapshot checksum mismatch: " + file);
++    }
++    Properties result = new Properties();
++    result.putAll(properties);
++    return result;
++  }
++
++  static void write(Path file, Properties properties) throws IOException {
++    if (properties.containsKey(DIGEST))
++      throw new IllegalArgumentException("Reserved receipt snapshot property");
++    Properties snapshot = new Properties();
++    snapshot.putAll(properties);
++    snapshot.setProperty(DIGEST, digest(properties));
++    Path guard = guard(file);
++    // Persist a sticky format guard before attempting the state commit. A failed first upgrade
++    // may require operator verification; it must never silently reopen as an empty legacy file.
++    if (!Files.exists(guard))
++      AtomicFilePersistence.replace(guard, p -> Files.writeString(p, GUARD));
++    if (Files.size(guard) > 128 || !Files.readString(guard).equals(GUARD))
++      throw new IOException("Invalid receipt snapshot guard: " + guard);
++    AtomicFilePersistence.replace(
++        file,
++        p -> {
++          try (var output = Files.newOutputStream(p)) {
++            snapshot.store(output, "STARCORE receipted owner snapshot v1");
++          }
++          if (Files.size(p) > MAX_BYTES)
++            throw new IOException("Receipt snapshot exceeds size limit");
++        });
++  }
++
++  private static boolean artifacts(Path file) {
++    return Files.exists(file)
++        || Files.exists(AtomicFilePersistence.temp(file))
++        || Files.exists(AtomicFilePersistence.backup(file))
++        || Files.exists(AtomicFilePersistence.deleteMarker(file));
++  }
++
++  private static Path guard(Path file) {
++    return file.resolveSibling(file.getFileName() + ".receipted");
++  }
++
++  private static String digest(Properties properties) {
++    try {
++      MessageDigest digest = MessageDigest.getInstance("SHA-256");
++      if (properties.size() != properties.stringPropertyNames().size())
++        throw new IllegalArgumentException("Receipt snapshot properties must be strings");
++      for (String key : new TreeSet<>(properties.stringPropertyNames())) {
++        for (String value : new String[] {key, properties.getProperty(key)}) {
++          byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
++          digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array());
++          digest.update(bytes);
++        }
++      }
++      return HexFormat.of().formatHex(digest.digest());
++    } catch (NoSuchAlgorithmException impossible) {
++      throw new IllegalStateException(impossible);
++    }
++  }
++}
+diff --git a/src/main/java/dev/starcore/starcore/module/army/ArmyModule.java b/src/main/java/dev/starcore/starcore/module/army/ArmyModule.java
+index 82abc6ea..717c64a8 100644
+--- a/src/main/java/dev/starcore/starcore/module/army/ArmyModule.java
++++ b/src/main/java/dev/starcore/starcore/module/army/ArmyModule.java
+@@ -32,7 +32,7 @@ public final class ArmyModule implements StarCoreModule {
+           "军队系统",
+           ModuleLayer.MODULE,
+           List.of("nation", "economy", "treasury"),
+-          List.of(ArmyService.class),
++          List.of(ArmyService.class, MilitarySupplyService.class),
+           "Provides army creation, management and battle system.");
+
+   private Plugin plugin;
+@@ -98,6 +98,24 @@ public final class ArmyModule implements StarCoreModule {
+
+     // 注册 ArmyService 到服务注册表
+     context.serviceRegistry().register(ArmyService.class, armyService);
++    context
++        .serviceRegistry()
++        .register(
++            MilitarySupplyService.class,
++            new MilitarySupplyServiceImpl(
++                plugin,
++                nationService,
++                armyService,
++                () ->
++                    context
++                        .serviceRegistry()
++                        .find(dev.starcore.starcore.module.city.CityService.class)
++                        .orElse(null),
++                () ->
++                    context
++                        .serviceRegistry()
++                        .find(dev.starcore.starcore.module.army.siege.SiegeService.class)
++                        .orElse(null)));
+
+     // 初始化战斗结果处理器（获取动画管理器）
+     GuiAnimationRegistry animRegistry = GuiAnimationRegistry.getInstance();
+diff --git a/src/main/java/dev/starcore/starcore/module/army/ArmyService.java b/src/main/java/dev/starcore/starcore/module/army/ArmyService.java
+index db95e50f..256f3a34 100644
+--- a/src/main/java/dev/starcore/starcore/module/army/ArmyService.java
++++ b/src/main/java/dev/starcore/starcore/module/army/ArmyService.java
+@@ -38,6 +38,8 @@ public final class ArmyService {
+   private final PersistenceService persistenceService;
+   private final ArmyStateCodec stateCodec;
+   private final ArmyConfig config;
++  private final MilitarySupplyLedger physicalSupply =
++      new MilitarySupplyLedger(MilitarySupplyService.Kind.ARMY);
+   private BukkitTask armyUpdateTask;
+   private BukkitTask periodicSaveTask;
+
+@@ -77,6 +79,7 @@ public final class ArmyService {
+
+     // 如果有持久化服务，加载已有数据
+     if (persistenceService != null) {
++      persistenceService.enableReceiptProtection(PERSISTENCE_NAMESPACE, ARMY_STATE_FILE);
+       loadArmies();
+     }
+
+@@ -91,6 +94,7 @@ public final class ArmyService {
+   /** 创建军队 消耗: 国库资金 */
+   public synchronized ArmyUnit createArmy(
+       UUID nationId, ArmyType type, int soldiers, Location location) {
++    physicalSupply.requireReady();
+     // 防御性参数检查
+     if (nationId == null || type == null || location == null) {
+       throw new IllegalArgumentException("nationId, type, and location must not be null");
+@@ -218,6 +222,7 @@ public final class ArmyService {
+
+   /** 解散军队 */
+   public synchronized void disbandArmy(UUID armyId) {
++    physicalSupply.requireReady();
+     ArmyUnit army = armies.get(armyId);
+     if (army == null) {
+       return;
+@@ -256,6 +261,7 @@ public final class ArmyService {
+
+   /** Changes a live army's state only after the complete army snapshot is durable. */
+   public synchronized void setArmyState(UUID armyId, ArmyState newState) {
++    physicalSupply.requireReady();
+     Objects.requireNonNull(armyId, "armyId");
+     Objects.requireNonNull(newState, "newState");
+     ArmyUnit army = armies.get(armyId);
+@@ -318,12 +324,14 @@ public final class ArmyService {
+
+   /** 获取军队 */
+   public Optional<ArmyUnit> getArmy(UUID armyId) {
++    physicalSupply.requireReady();
+     ArmyUnit army = armies.get(armyId);
+     return army == null || !army.isAlive() ? Optional.empty() : Optional.of(army);
+   }
+
+   /** 获取国家的所有军队 */
+   public List<ArmyUnit> getNationArmies(UUID nationId) {
++    physicalSupply.requireReady();
+     Set<UUID> armyIds = nationArmies.getOrDefault(nationId, Collections.emptySet());
+     return armyIds.stream()
+         .map(armies::get)
+@@ -334,6 +342,7 @@ public final class ArmyService {
+
+   /** 移动军队 */
+   public synchronized void moveArmy(UUID armyId, Location destination) {
++    physicalSupply.requireReady();
+     if (armyId == null || destination == null) {
+       throw new IllegalArgumentException("armyId and destination must not be null");
+     }
+@@ -381,6 +390,7 @@ public final class ArmyService {
+
+   /** 发起战斗 */
+   public synchronized BattleResult attack(UUID attackerId, UUID defenderId) {
++    physicalSupply.requireReady();
+     ArmyUnit attacker = armies.get(attackerId);
+     ArmyUnit defender = armies.get(defenderId);
+
+@@ -415,6 +425,7 @@ public final class ArmyService {
+
+   /** Persists the current complete army state and waits for durable completion. */
+   public synchronized void persistCurrentArmyState() {
++    physicalSupply.requireReady();
+     if (persistenceService == null) {
+       return;
+     }
+@@ -432,6 +443,7 @@ public final class ArmyService {
+
+   /** Restores several armies together and persists one complete rollback snapshot. */
+   public synchronized void restoreArmyStates(Collection<ArmyUnit> snapshots) {
++    physicalSupply.requireReady();
+     Objects.requireNonNull(snapshots, "snapshots");
+     List<ArmyUnit> copies = snapshots.stream().map(ArmyUnit::copy).toList();
+     if (copies.isEmpty()) {
+@@ -476,6 +488,7 @@ public final class ArmyService {
+
+   /** 补给军队 消耗: 国库资金 */
+   public synchronized void resupplyArmy(UUID armyId) {
++    physicalSupply.requireReady();
+     if (armyId == null) {
+       throw new IllegalArgumentException("armyId must not be null");
+     }
+@@ -541,8 +554,92 @@ public final class ArmyService {
+     }
+   }
+
++  synchronized Optional<MilitarySupplyService.Target> physicalSupplyTarget(UUID id) {
++    physicalSupply.requireReady();
++    return getArmy(id)
++        .filter(a -> a.location() != null && a.location().getWorld() != null)
++        .map(
++            a ->
++                new MilitarySupplyService.Target(
++                    MilitarySupplyService.Kind.ARMY,
++                    a.id(),
++                    NationId.of(a.nationId()),
++                    a.createdAt().toEpochMilli(),
++                    supplyPosition(a.location()),
++                    a.supply(),
++                    100,
++                    a.state().name()));
++  }
++
++  synchronized Optional<MilitarySupplyService.Receipt> physicalSupplyReceipt(String id) {
++    return physicalSupply.receipt(id);
++  }
++
++  synchronized MilitarySupplyService.Receipt commitPhysicalSupply(
++      MilitarySupplyService.Request request, boolean cancel) {
++    physicalSupply.requireReady();
++    var existing = physicalSupply.existing(request);
++    if (existing.isPresent()) return existing.get();
++    if (persistenceService == null)
++      throw new IllegalStateException("Durable army storage is required");
++    ArmyUnit current = null, next = null;
++    int before = 0, after = 0;
++    if (!cancel) {
++      current =
++          getArmy(request.targetId())
++              .orElseThrow(() -> new IllegalArgumentException("Army is unavailable"));
++      var target = physicalSupplyTarget(current.id()).orElseThrow();
++      if (!target.nation().equals(request.nation())
++          || target.createdAt() != request.targetCreatedAt()
++          || !target.position().equals(request.destination())
++          || request.units() > target.capacity() - target.stock())
++        throw new IllegalArgumentException("Army identity, position or supply capacity changed");
++      before = current.supply();
++      next = current.copy();
++      next.resupply(request.units());
++      after = next.supply();
++    }
++    var receipt =
++        new MilitarySupplyService.Receipt(
++            request,
++            cancel
++                ? MilitarySupplyService.Outcome.CANCELLED
++                : MilitarySupplyService.Outcome.DELIVERED,
++            before,
++            after,
++            System.currentTimeMillis());
++    Properties props = new Properties();
++    props.putAll(unparsedArmyRecords);
++    for (ArmyUnit army : armies.values()) {
++      ArmyUnit value = next != null && army.id().equals(next.id()) ? next : army;
++      props.setProperty(value.id().toString(), stateCodec.encode(value));
++    }
++    physicalSupply.appendTo(props, receipt);
++    try {
++      persistenceService.savePropertiesAsync(PERSISTENCE_NAMESPACE, ARMY_STATE_FILE, props).join();
++    } catch (RuntimeException failure) {
++      // An unsuccessful acknowledgement can follow a successful disk write. Do not overwrite it.
++      physicalSupply.poison();
++      throw new IllegalStateException("Military supply commit uncertain; reload required", failure);
++    }
++    if (next != null) current.restoreFrom(next);
++    physicalSupply.publish(receipt);
++    return receipt;
++  }
++
++  static MilitarySupplyService.Position supplyPosition(Location location) {
++    location.checkFinite();
++    return new MilitarySupplyService.Position(
++        location.getWorld().getUID(),
++        location.getWorld().getName(),
++        location.getBlockX(),
++        location.getBlockY(),
++        location.getBlockZ());
++  }
++
+   /** 预测战斗结果 */
+   public BattleCalculator.BattlePrediction predictBattle(UUID attackerId, UUID defenderId) {
++    physicalSupply.requireReady();
+     ArmyUnit attacker = armies.get(attackerId);
+     ArmyUnit defender = armies.get(defenderId);
+
+@@ -555,6 +652,7 @@ public final class ArmyService {
+
+   /** 获取某位置附近的军队 */
+   public List<ArmyUnit> getArmiesNear(Location location, double radius) {
++    physicalSupply.requireReady();
+     if (location == null || location.getWorld() == null) {
+       return Collections.emptyList();
+     }
+@@ -606,6 +704,7 @@ public final class ArmyService {
+
+   /** 更新军队状态 */
+   private synchronized void updateArmy(ArmyUnit army) {
++    if (!physicalSupply.ready()) return;
+     if (!army.isAlive()) {
+       tryDisbandDefeatedArmy(army.id());
+       return;
+@@ -683,8 +782,10 @@ public final class ArmyService {
+
+     try {
+       var props = persistenceService.loadProperties(PERSISTENCE_NAMESPACE, ARMY_STATE_FILE);
++      physicalSupply.restore(props);
+       boolean removedDestroyedArmy = false;
+       for (String key : props.stringPropertyNames()) {
++        if (key.equals(MilitarySupplyLedger.KEY)) continue;
+         String json = props.getProperty(key);
+         try {
+           ArmyUnit army = stateCodec.decode(json);
+@@ -718,12 +819,14 @@ public final class ArmyService {
+       }
+       plugin.getLogger().info("Loaded " + armies.size() + " armies from persistence");
+     } catch (Exception e) {
++      physicalSupply.poison();
+       plugin.getLogger().warning("Failed to load armies: " + e.getMessage());
+     }
+   }
+
+   /** 保存所有军队 */
+   private synchronized void saveAllArmies() {
++    if (!physicalSupply.ready()) return;
+     if (persistenceService == null) {
+       return;
+     }
+@@ -756,7 +859,9 @@ public final class ArmyService {
+   private synchronized CompletableFuture<Void> saveArmySnapshot(
+       UUID excludedArmyId, String failureMessage) {
+     try {
++      physicalSupply.requireReady();
+       var props = new java.util.Properties();
++      physicalSupply.appendTo(props, null);
+       props.putAll(unparsedArmyRecords);
+       for (Map.Entry<UUID, ArmyUnit> entry : armies.entrySet()) {
+         if (entry.getKey().equals(excludedArmyId)) {
+diff --git a/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyAuthority.java b/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyAuthority.java
+new file mode 100644
+index 00000000..27a0e4c9
+--- /dev/null
++++ b/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyAuthority.java
+@@ -0,0 +1,41 @@
++package dev.starcore.starcore.module.army;
++
++import dev.starcore.starcore.module.army.MilitarySupplyService.*;
++import dev.starcore.starcore.module.city.CityService;
++import dev.starcore.starcore.module.nation.NationService;
++import java.util.*;
++import org.bukkit.plugin.Plugin;
++
++/** Shared authority check for both the public facade and separately exposed siege owner. */
++public final class MilitarySupplyAuthority {
++  private MilitarySupplyAuthority() {}
++
++  public static void requireFounder(Plugin plugin, NationService nations, Request q) {
++    if (!plugin.getServer().isPrimaryThread())
++      throw new IllegalStateException("Military supplies require the Paper main thread");
++    if (!nations.isFounder(q.actor(), q.nation())
++        || nations.nationById(q.nation()).isEmpty()
++        || nations.nationOf(q.actor()).filter(n -> n.id().equals(q.nation())).isEmpty())
++      throw new IllegalArgumentException("Military supplies require the current member founder");
++  }
++
++  public static void requireDepot(
++      Plugin plugin, NationService nations, CityService service, Request q) {
++    if (service == null) throw new IllegalStateException("City authority unavailable");
++    for (UUID id : Set.copyOf(List.of(q.sourceCity(), q.depotCity())))
++      if (service.getCity(id).filter(c -> c.nationId().equals(q.nation())).isEmpty())
++        throw new IllegalArgumentException("Military supply city ownership changed");
++    Position p = q.destination();
++    var world = plugin.getServer().getWorld(p.worldId());
++    if (world == null
++        || !world.getName().equals(p.worldName())
++        || !world.isChunkLoaded(p.x() >> 4, p.z() >> 4))
++      throw new IllegalArgumentException("Military destination world or chunk unavailable");
++    var depot = service.getCity(q.depotCity()).orElseThrow();
++    var claim = nations.claimAt(p.worldName(), p.x() >> 4, p.z() >> 4).orElse(null);
++    if (!depot.hasClaim(p.worldName(), p.x() >> 4, p.z() >> 4)
++        || claim == null
++        || !q.nation().toString().equals(claim.ownerId()))
++      throw new IllegalArgumentException("Military depot requires both city and national claims");
++  }
++}
+diff --git a/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyLedger.java b/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyLedger.java
+new file mode 100644
+index 00000000..3d49cc02
+--- /dev/null
++++ b/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyLedger.java
+@@ -0,0 +1,214 @@
++package dev.starcore.starcore.module.army;
++
++import com.google.gson.*;
++import dev.starcore.starcore.module.army.MilitarySupplyService.*;
++import dev.starcore.starcore.module.nation.model.NationId;
++import java.util.*;
++
++/** Internal owner helper. Its properties must be committed in the same file as the unit stock. */
++public final class MilitarySupplyLedger {
++  public static final String KEY = "__starcore_physical_supply_v1__";
++  public static final int MAX_RECEIPTS = 10_000;
++  private final Kind kind;
++  private final Map<String, Receipt> receipts = new TreeMap<>();
++  private boolean uncertain;
++  private boolean initialized;
++
++  public MilitarySupplyLedger(Kind kind) {
++    this.kind = Objects.requireNonNull(kind);
++  }
++
++  public void requireReady() {
++    if (uncertain)
++      throw new IllegalStateException("Military supply persistence requires verified reload");
++  }
++
++  public boolean ready() {
++    return !uncertain;
++  }
++
++  public void poison() {
++    uncertain = true;
++  }
++
++  public Optional<Receipt> receipt(String id) {
++    requireReady();
++    return Optional.ofNullable(receipts.get(id));
++  }
++
++  public Optional<Receipt> existing(Request request) {
++    requireReady();
++    if (request.kind() != kind) throw new IllegalArgumentException("Wrong military target kind");
++    Receipt old = receipts.get(request.transactionId());
++    if (old != null && !old.request().equals(request))
++      throw new IllegalArgumentException("Military transaction id conflict");
++    return Optional.ofNullable(old);
++  }
++
++  public void appendTo(Properties properties, Receipt pending) {
++    requireReady();
++    if (pending == null && receipts.isEmpty() && !initialized) return;
++    TreeMap<String, Receipt> all = new TreeMap<>(receipts);
++    if (pending != null) {
++      existing(pending.request());
++      all.put(pending.request().transactionId(), pending);
++    }
++    if (all.size() > MAX_RECEIPTS)
++      throw new IllegalStateException("Military supply receipt capacity reached");
++    JsonObject root = new JsonObject();
++    root.addProperty("schema", 1);
++    root.addProperty("kind", kind.name());
++    JsonArray rows = new JsonArray();
++    all.values().forEach(r -> rows.add(encode(r)));
++    root.add("receipts", rows);
++    properties.setProperty(KEY, root.toString());
++  }
++
++  public void publish(Receipt receipt) {
++    existing(receipt.request());
++    receipts.put(receipt.request().transactionId(), receipt);
++    initialized = true;
++  }
++
++  public void restore(Properties properties) {
++    if (!receipts.isEmpty())
++      throw new IllegalStateException("Military receipts already initialized");
++    try {
++      for (String key : properties.stringPropertyNames())
++        if (key.startsWith("__starcore_physical_supply") && !key.equals(KEY))
++          throw new IllegalArgumentException("Unknown military receipt schema");
++      String raw = properties.getProperty(KEY);
++      if (raw == null) return;
++      initialized = true;
++      if (raw.length() > 16_000_000)
++        throw new IllegalArgumentException("Military receipt file too large");
++      JsonObject root = JsonParser.parseString(raw).getAsJsonObject();
++      keys(root, "schema", "kind", "receipts");
++      if (number(root, "schema") != 1 || !text(root, "kind").equals(kind.name()))
++        throw new IllegalArgumentException("Military receipt schema or kind differs");
++      JsonArray rows = root.getAsJsonArray("receipts");
++      if (rows.size() > MAX_RECEIPTS)
++        throw new IllegalArgumentException("Too many military receipts");
++      Map<String, Receipt> restored = new TreeMap<>();
++      for (JsonElement row : rows) {
++        Receipt receipt = decode(row.getAsJsonObject());
++        if (receipt.request().kind() != kind
++            || restored.put(receipt.request().transactionId(), receipt) != null)
++          throw new IllegalArgumentException("Duplicate or wrong-kind military receipt");
++      }
++      receipts.putAll(restored);
++      Properties canonical = new Properties();
++      appendTo(canonical, null);
++      if (!raw.equals(canonical.getProperty(KEY)))
++        throw new IllegalArgumentException("Noncanonical military receipt data");
++    } catch (RuntimeException failure) {
++      poison();
++      throw new IllegalStateException("Military receipt restore failed", failure);
++    }
++  }
++
++  private static JsonObject encode(Receipt r) {
++    Request q = r.request();
++    Position p = q.destination();
++    JsonObject o = new JsonObject();
++    o.addProperty("id", q.transactionId());
++    o.addProperty("actor", q.actor().toString());
++    o.addProperty("nation", q.nation().value().toString());
++    o.addProperty("source", q.sourceCity().toString());
++    o.addProperty("depot", q.depotCity().toString());
++    o.addProperty("kind", q.kind().name());
++    o.addProperty("target", q.targetId().toString());
++    o.addProperty("created", q.targetCreatedAt());
++    o.addProperty("world", p.worldId().toString());
++    o.addProperty("worldName", p.worldName());
++    o.addProperty("x", p.x());
++    o.addProperty("y", p.y());
++    o.addProperty("z", p.z());
++    o.addProperty("units", q.units());
++    o.addProperty("description", q.description());
++    o.addProperty("outcome", r.outcome().name());
++    o.addProperty("before", r.before());
++    o.addProperty("after", r.after());
++    o.addProperty("committed", r.committedAt());
++    return o;
++  }
++
++  private static Receipt decode(JsonObject o) {
++    keys(
++        o,
++        "id",
++        "actor",
++        "nation",
++        "source",
++        "depot",
++        "kind",
++        "target",
++        "created",
++        "world",
++        "worldName",
++        "x",
++        "y",
++        "z",
++        "units",
++        "description",
++        "outcome",
++        "before",
++        "after",
++        "committed");
++    Position p =
++        new Position(
++            uuid(o, "world"),
++            text(o, "worldName"),
++            integer(o, "x"),
++            integer(o, "y"),
++            integer(o, "z"));
++    Request q =
++        new Request(
++            text(o, "id"),
++            uuid(o, "actor"),
++            NationId.of(uuid(o, "nation")),
++            uuid(o, "source"),
++            uuid(o, "depot"),
++            Kind.valueOf(text(o, "kind")),
++            uuid(o, "target"),
++            number(o, "created"),
++            p,
++            integer(o, "units"),
++            text(o, "description"));
++    return new Receipt(
++        q,
++        Outcome.valueOf(text(o, "outcome")),
++        integer(o, "before"),
++        integer(o, "after"),
++        number(o, "committed"));
++  }
++
++  private static void keys(JsonObject o, String... names) {
++    if (!o.keySet().equals(Set.of(names)))
++      throw new IllegalArgumentException("Unknown or missing military receipt fields");
++  }
++
++  private static String text(JsonObject o, String key) {
++    JsonPrimitive v = o.getAsJsonPrimitive(key);
++    if (!v.isString()) throw new IllegalArgumentException("Expected string");
++    return v.getAsString();
++  }
++
++  private static long number(JsonObject o, String key) {
++    JsonPrimitive v = o.getAsJsonPrimitive(key);
++    if (!v.isNumber() || !v.getAsString().matches("-?(0|[1-9][0-9]*)"))
++      throw new IllegalArgumentException("Expected integer");
++    return Long.parseLong(v.getAsString());
++  }
++
++  private static int integer(JsonObject o, String key) {
++    return Math.toIntExact(number(o, key));
++  }
++
++  private static UUID uuid(JsonObject o, String key) {
++    String v = text(o, key);
++    UUID id = UUID.fromString(v);
++    if (!id.toString().equals(v)) throw new IllegalArgumentException("Noncanonical UUID");
++    return id;
++  }
++}
+diff --git a/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyService.java b/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyService.java
+new file mode 100644
+index 00000000..24e938fc
+--- /dev/null
++++ b/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyService.java
+@@ -0,0 +1,139 @@
++package dev.starcore.starcore.module.army;
++
++import dev.starcore.starcore.module.nation.model.NationId;
++import java.util.Objects;
++import java.util.Optional;
++import java.util.UUID;
++
++/**
++ * Receipted physical supplies supplied by a trusted plugin. All methods require the Paper main
++ * thread. The caller escrows physical inputs before delivery; this service never creates items or
++ * spends treasury money. A receipt and the target's new supply are one durable owner snapshot.
++ */
++public interface MilitarySupplyService {
++  enum Kind {
++    ARMY,
++    SIEGE
++  }
++
++  enum Outcome {
++    DELIVERED,
++    CANCELLED
++  }
++
++  record Position(UUID worldId, String worldName, int x, int y, int z) {
++    public Position {
++      Objects.requireNonNull(worldId, "worldId");
++      if (worldName == null
++          || worldName.isBlank()
++          || worldName.length() > 128
++          || Math.abs((long) x) > 30_000_000
++          || Math.abs((long) z) > 30_000_000
++          || Math.abs((long) y) > 30_000_000)
++        throw new IllegalArgumentException("Invalid military position");
++    }
++  }
++
++  /**
++   * Immutable observation. Stock is advisory; capacity, life and ownership are checked on delivery.
++   */
++  record Target(
++      Kind kind,
++      UUID id,
++      NationId nation,
++      long createdAt,
++      Position position,
++      int stock,
++      int capacity,
++      String state) {
++    public Target {
++      Objects.requireNonNull(kind);
++      Objects.requireNonNull(id);
++      Objects.requireNonNull(nation);
++      Objects.requireNonNull(position);
++      Objects.requireNonNull(state);
++      if (createdAt < 0 || capacity != 100 || stock < 0 || stock > capacity || state.length() > 64)
++        throw new IllegalArgumentException("Invalid military target");
++    }
++  }
++
++  record Request(
++      String transactionId,
++      UUID actor,
++      NationId nation,
++      UUID sourceCity,
++      UUID depotCity,
++      Kind kind,
++      UUID targetId,
++      long targetCreatedAt,
++      Position destination,
++      int units,
++      String description) {
++    public Request {
++      if (transactionId == null || !transactionId.matches("[a-zA-Z0-9:_-]{1,160}"))
++        throw new IllegalArgumentException("Invalid military transaction id");
++      Objects.requireNonNull(actor);
++      Objects.requireNonNull(nation);
++      Objects.requireNonNull(sourceCity);
++      Objects.requireNonNull(depotCity);
++      Objects.requireNonNull(kind);
++      Objects.requireNonNull(targetId);
++      Objects.requireNonNull(destination);
++      if (targetCreatedAt < 0
++          || units < 1
++          || units > 100
++          || description == null
++          || description.isBlank()
++          || description.length() > 200)
++        throw new IllegalArgumentException("Invalid military supply request");
++    }
++  }
++
++  /** A durable cancellation rules out later delivery with the same business id. */
++  record Receipt(Request request, Outcome outcome, int before, int after, long committedAt) {
++    public Receipt {
++      Objects.requireNonNull(request);
++      Objects.requireNonNull(outcome);
++      if (committedAt < request.targetCreatedAt()
++          || before < 0
++          || after > 100
++          || (outcome == Outcome.DELIVERED && after - before != request.units())
++          || (outcome == Outcome.CANCELLED && (before != 0 || after != 0)))
++        throw new IllegalArgumentException("Invalid military supply receipt");
++    }
++  }
++
++  record Wall(
++      UUID id,
++      NationId nation,
++      Position position,
++      int health,
++      int maximumHealth,
++      boolean underSiege) {
++    public Wall {
++      Objects.requireNonNull(id);
++      Objects.requireNonNull(nation);
++      Objects.requireNonNull(position);
++      if (health < 0 || maximumHealth < 1 || health > maximumHealth)
++        throw new IllegalArgumentException("Invalid siege wall snapshot");
++    }
++  }
++
++  record SiegeContext(Target unit, boolean deployed, Optional<Wall> wall) {
++    public SiegeContext {
++      Objects.requireNonNull(unit);
++      Objects.requireNonNull(wall);
++      if (unit.kind() != Kind.SIEGE) throw new IllegalArgumentException("Expected siege target");
++    }
++  }
++
++  Optional<Target> target(Kind kind, UUID id);
++
++  Optional<SiegeContext> siegeContext(UUID id);
++
++  Receipt deliver(Request request);
++
++  Receipt cancel(Request request);
++
++  Optional<Receipt> receipt(Kind kind, String transactionId);
++}
+diff --git a/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyServiceImpl.java b/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyServiceImpl.java
+new file mode 100644
+index 00000000..6f784872
+--- /dev/null
++++ b/src/main/java/dev/starcore/starcore/module/army/MilitarySupplyServiceImpl.java
+@@ -0,0 +1,118 @@
++package dev.starcore.starcore.module.army;
++
++import dev.starcore.starcore.module.army.MilitarySupplyService.*;
++import dev.starcore.starcore.module.army.siege.SiegeService;
++import dev.starcore.starcore.module.city.CityService;
++import dev.starcore.starcore.module.nation.NationService;
++import java.util.*;
++import java.util.function.Supplier;
++import org.bukkit.plugin.Plugin;
++
++/** One public main-thread authority gate, with each target owner retaining atomic persistence. */
++final class MilitarySupplyServiceImpl implements MilitarySupplyService {
++  private final Plugin plugin;
++  private final NationService nations;
++  private final ArmyService armies;
++  private final Supplier<CityService> cities;
++  private final Supplier<SiegeService> sieges;
++
++  MilitarySupplyServiceImpl(
++      Plugin plugin,
++      NationService nations,
++      ArmyService armies,
++      Supplier<CityService> cities,
++      Supplier<SiegeService> sieges) {
++    this.plugin = Objects.requireNonNull(plugin);
++    this.nations = Objects.requireNonNull(nations);
++    this.armies = Objects.requireNonNull(armies);
++    this.cities = Objects.requireNonNull(cities);
++    this.sieges = Objects.requireNonNull(sieges);
++  }
++
++  @Override
++  public Optional<Target> target(Kind kind, UUID id) {
++    thread();
++    Objects.requireNonNull(kind);
++    Objects.requireNonNull(id);
++    Optional<Target> target =
++        kind == Kind.ARMY ? armies.physicalSupplyTarget(id) : siege().physicalSupplyTarget(id);
++    return target.filter(
++        t -> nations.nationById(t.nation()).isPresent() && worldAvailable(t.position()));
++  }
++
++  @Override
++  public Optional<SiegeContext> siegeContext(UUID id) {
++    thread();
++    var target = target(Kind.SIEGE, id);
++    if (target.isEmpty()) return Optional.empty();
++    var service = siege();
++    var unit = service.getSiege(id).orElseThrow();
++    Optional<Wall> wall =
++        unit.siegeTarget() == null
++            ? Optional.empty()
++            : service
++                .getWall(unit.siegeTarget())
++                .map(
++                    w ->
++                        new Wall(
++                            w.id(),
++                            dev.starcore.starcore.module.nation.model.NationId.of(w.nationId()),
++                            ArmyService.supplyPosition(w.location()),
++                            w.currentHealth(),
++                            w.maxHealth(),
++                            w.isUnderSiege()));
++    return Optional.of(new SiegeContext(target.get(), unit.isDeployed(), wall));
++  }
++
++  @Override
++  public Optional<Receipt> receipt(Kind kind, String id) {
++    thread();
++    Objects.requireNonNull(kind);
++    Objects.requireNonNull(id);
++    return kind == Kind.ARMY ? armies.physicalSupplyReceipt(id) : siege().physicalSupplyReceipt(id);
++  }
++
++  @Override
++  public Receipt deliver(Request request) {
++    return submit(request, false);
++  }
++
++  @Override
++  public Receipt cancel(Request request) {
++    return submit(request, true);
++  }
++
++  private Receipt submit(Request q, boolean cancel) {
++    thread();
++    Objects.requireNonNull(q);
++    MilitarySupplyAuthority.requireFounder(plugin, nations, q);
++    var old = receipt(q.kind(), q.transactionId());
++    if (old.isPresent()) {
++      if (!old.get().request().equals(q))
++        throw new IllegalArgumentException("Military transaction id conflict");
++      return old.get();
++    }
++    if (!cancel) MilitarySupplyAuthority.requireDepot(plugin, nations, cities.get(), q);
++    return q.kind() == Kind.ARMY
++        ? armies.commitPhysicalSupply(q, cancel)
++        : siege().commitPhysicalSupply(q, cancel);
++  }
++
++  private boolean worldAvailable(Position p) {
++    var w = plugin.getServer().getWorld(p.worldId());
++    return w != null
++        && w.getName().equals(p.worldName())
++        && w.isChunkLoaded(p.x() >> 4, p.z() >> 4);
++  }
++
++  private SiegeService siege() {
++    SiegeService result = sieges.get();
++    if (result == null) throw new IllegalStateException("Siege supply authority unavailable");
++    return result;
++  }
++
++  private void thread() {
++    if (!plugin.getServer().isPrimaryThread())
++      throw new IllegalStateException("Military supply authority requires the Paper main thread");
++  }
++}
+diff --git a/src/main/java/dev/starcore/starcore/module/army/siege/SiegeModule.java b/src/main/java/dev/starcore/starcore/module/army/siege/SiegeModule.java
+index d15c7cfc..b488f5c3 100644
+--- a/src/main/java/dev/starcore/starcore/module/army/siege/SiegeModule.java
++++ b/src/main/java/dev/starcore/starcore/module/army/siege/SiegeModule.java
+@@ -22,7 +22,7 @@ public final class SiegeModule implements StarCoreModule, SiegeService {
+           "siege",
+           "攻城器械系统",
+           ModuleLayer.MODULE,
+-          List.of("nation", "economy"),
++          List.of("nation", "economy", "treasury"),
+           List.of(SiegeService.class),
+           "Provides siege weapons creation, deployment, and wall assault capabilities.");
+
+@@ -50,8 +50,7 @@ public final class SiegeModule implements StarCoreModule, SiegeService {
+     this.treasuryService =
+         context
+             .serviceRegistry()
+-            .find(dev.starcore.starcore.module.treasury.TreasuryService.class)
+-            .orElse(null);
++            .require(dev.starcore.starcore.module.treasury.TreasuryService.class);
+
+     // 从配置读取攻城器械配置
+     ConfigurationSection config = context.plugin().getConfig().getConfigurationSection("siege");
+@@ -108,7 +107,12 @@ public final class SiegeModule implements StarCoreModule, SiegeService {
+             siegeConfig,
+             typeConfigs,
+             messages,
+-            persistenceService);
++            persistenceService,
++            () ->
++                context
++                    .serviceRegistry()
++                    .find(dev.starcore.starcore.module.city.CityService.class)
++                    .orElse(null));
+
+     // 注册命令
+     siegeCommand = new SiegeCommand(siegeServiceImpl, nationService, messages);
+@@ -142,6 +146,27 @@ public final class SiegeModule implements StarCoreModule, SiegeService {
+     context.plugin().getLogger().info("Siege module disabled");
+   }
+
++  @Override
++  public java.util.Optional<dev.starcore.starcore.module.army.MilitarySupplyService.Target>
++      physicalSupplyTarget(java.util.UUID id) {
++    if (siegeServiceImpl == null) throw new IllegalStateException("Siege is disabled");
++    return siegeServiceImpl.physicalSupplyTarget(id);
++  }
++
++  @Override
++  public java.util.Optional<dev.starcore.starcore.module.army.MilitarySupplyService.Receipt>
++      physicalSupplyReceipt(String id) {
++    if (siegeServiceImpl == null) throw new IllegalStateException("Siege is disabled");
++    return siegeServiceImpl.physicalSupplyReceipt(id);
++  }
++
++  @Override
++  public dev.starcore.starcore.module.army.MilitarySupplyService.Receipt commitPhysicalSupply(
++      dev.starcore.starcore.module.army.MilitarySupplyService.Request request, boolean cancel) {
++    if (siegeServiceImpl == null) throw new IllegalStateException("Siege is disabled");
++    return siegeServiceImpl.commitPhysicalSupply(request, cancel);
++  }
++
+   // ==================== SiegeService Implementation ====================
+
+   @Override
+diff --git a/src/main/java/dev/starcore/starcore/module/army/siege/SiegeService.java b/src/main/java/dev/starcore/starcore/module/army/siege/SiegeService.java
+index 59278315..de4f90cc 100644
+--- a/src/main/java/dev/starcore/starcore/module/army/siege/SiegeService.java
++++ b/src/main/java/dev/starcore/starcore/module/army/siege/SiegeService.java
+@@ -2,203 +2,219 @@ package dev.starcore.starcore.module.army.siege;
+
+ import dev.starcore.starcore.module.army.siege.model.*;
+
+-/**
+- * 攻城器械服务接口
+- * 提供攻城器械的创建、管理、部署、攻击等功能
+- */
++/** 攻城器械服务接口 提供攻城器械的创建、管理、部署、攻击等功能 */
+ public interface SiegeService {
+-
+-    /**
+-     * 攻城器械配置
+-     */
+-    record SiegeConfig(
+-        int maxSiegePerNation,
+-        int minCrewSize,
+-        int maxCrewSize,
+-        long deploymentCooldownSeconds
+-    ) {
+-        public static SiegeConfig defaults() {
+-            return new SiegeConfig(5, 5, 50, 300);
+-        }
+-
+-        public static SiegeConfig fromConfig(org.bukkit.configuration.ConfigurationSection section) {
+-            if (section == null) {
+-                return defaults();
+-            }
+-            return new SiegeConfig(
+-                section.getInt("max-siege-per-nation", 5),
+-                section.getInt("min-crew-size", 5),
+-                section.getInt("max-crew-size", 50),
+-                section.getLong("deployment-cooldown-seconds", 300)
+-            );
+-        }
++  default java.util.Optional<dev.starcore.starcore.module.army.MilitarySupplyService.Target>
++      physicalSupplyTarget(java.util.UUID id) {
++    throw new IllegalStateException("Receipted siege supplies unavailable");
++  }
++
++  default java.util.Optional<dev.starcore.starcore.module.army.MilitarySupplyService.Receipt>
++      physicalSupplyReceipt(String id) {
++    throw new IllegalStateException("Receipted siege supplies unavailable");
++  }
++
++  /**
++   * Internal owner commit; players and integrations use the registered MilitarySupplyService
++   * authority.
++   */
++  default dev.starcore.starcore.module.army.MilitarySupplyService.Receipt commitPhysicalSupply(
++      dev.starcore.starcore.module.army.MilitarySupplyService.Request request, boolean cancel) {
++    throw new IllegalStateException("Receipted siege supplies unavailable");
++  }
++
++  /** 攻城器械配置 */
++  record SiegeConfig(
++      int maxSiegePerNation, int minCrewSize, int maxCrewSize, long deploymentCooldownSeconds) {
++    public static SiegeConfig defaults() {
++      return new SiegeConfig(5, 5, 50, 300);
+     }
+
+-    /**
+-     * 获取配置
+-     */
+-    SiegeConfig getConfig();
+-
+-    /**
+-     * 获取攻城器械类型配置
+-     */
+-    SiegeTypeConfig getTypeConfig(SiegeType type);
+-
+-    /**
+-     * 创建攻城器械
+-     * @param nationId 国家ID
+-     * @param type 器械类型
+-     * @param crewSize 船员数量
+-     * @param location 部署位置
+-     * @return 创建的攻城器械
+-     */
+-    SiegeUnit createSiege(java.util.UUID nationId, SiegeType type, int crewSize, org.bukkit.Location location);
+-
+-    /**
+-     * 部署攻城器械到目标位置
+-     * @param siegeId 攻城器械ID
+-     * @param targetLocation 目标位置
+-     */
+-    void deploySiege(java.util.UUID siegeId, org.bukkit.Location targetLocation);
+-
+-    /**
+-     * 启动攻城
+-     * @param siegeId 攻城器械ID
+-     * @param targetWallId 目标城墙ID
+-     */
+-    SiegeResult startSiege(java.util.UUID siegeId, java.util.UUID targetWallId);
+-
+-    /**
+-     * 攻城器械开火
+-     * @param siegeId 攻城器械ID
+-     * @param targetLocation 目标位置
+-     * @return 造成的伤害
+-     */
+-    double fireSiege(java.util.UUID siegeId, org.bukkit.Location targetLocation);
+-
+-    /**
+-     * 修复攻城器械
+-     * @param siegeId 攻城器械ID
+-     * @param repairAmount 修复量
+-     */
+-    void repairSiege(java.util.UUID siegeId, double repairAmount);
+-
+-    /**
+-     * 解散攻城器械
+-     * @param siegeId 攻城器械ID
+-     */
+-    void disbandSiege(java.util.UUID siegeId);
+-
+-    /**
+-     * 获取攻城器械
+-     * @param siegeId 攻城器械ID
+-     * @return 攻城器械（如果存在）
+-     */
+-    java.util.Optional<SiegeUnit> getSiege(java.util.UUID siegeId);
+-
+-    /**
+-     * 获取国家的所有攻城器械
+-     * @param nationId 国家ID
+-     * @return 攻城器械列表
+-     */
+-    java.util.List<SiegeUnit> getNationSieges(java.util.UUID nationId);
+-
+-    /**
+-     * 获取某位置附近的攻城器械
+-     * @param location 位置
+-     * @param radius 半径
+-     * @return 攻城器械列表
+-     */
+-    java.util.List<SiegeUnit> getSiegesNear(org.bukkit.Location location, double radius);
+-
+-    /**
+-     * 创建/注册城墙
+-     * @param location 位置
+-     * @param nationId 所属国家ID
+-     * @param type 城墙类型
+-     * @return 城墙数据
+-     */
+-    WallData createWall(org.bukkit.Location location, java.util.UUID nationId, WallType type);
+-
+-    /**
+-     * 获取城墙
+-     * @param wallId 城墙ID
+-     * @return 城墙数据
+-     */
+-    java.util.Optional<WallData> getWall(java.util.UUID wallId);
+-
+-    /**
+-     * 获取某位置最近的城墙
+-     * @param location 位置
+-     * @param maxDistance 最大距离
+-     * @return 城墙数据
+-     */
+-    java.util.Optional<WallData> getNearestWall(org.bukkit.Location location, double maxDistance);
+-
+-    /**
+-     * 修复城墙
+-     * @param wallId 城墙ID
+-     * @param repairAmount 修复量
+-     */
+-    void repairWall(java.util.UUID wallId, double repairAmount);
+-
+-    /**
+-     * 重新装载攻城器械弹药
+-     * @param siegeId 攻城器械ID
+-     * @param amount 弹药数量
+-     */
+-    void reloadSiege(java.util.UUID siegeId, int amount);
+-
+-    /**
+-     * 移动攻城器械到新位置
+-     * @param siegeId 攻城器械ID
+-     * @param targetLocation 目标位置
+-     */
+-    void moveSiege(java.util.UUID siegeId, org.bukkit.Location targetLocation);
+-
+-    /**
+-     * 让攻城器械撤退
+-     * @param siegeId 攻城器械ID
+-     */
+-    void retreatSiege(java.util.UUID siegeId);
+-
+-    /**
+-     * 检查攻城器械部署冷却
+-     * @param nationId 国家ID
+-     * @return 是否可以部署
+-     */
+-    boolean canDeploy(java.util.UUID nationId);
+-
+-    /**
+-     * 获取部署冷却剩余时间（秒）
+-     * @param nationId 国家ID
+-     * @return 剩余时间，0表示可以部署
+-     */
+-    long getDeploymentCooldownRemaining(java.util.UUID nationId);
+-
+-    /**
+-     * 获取攻城器械类型信息
+-     */
+-    record SiegeTypeConfig(
+-        int maxPerType,
+-        int effectiveRange,
+-        double baseDamage,
+-        double siegeDamageMultiplier,
+-        int constructionCost,
+-        int maintenanceCostPerHour
+-    ) {
+-        public static SiegeTypeConfig defaults() {
+-            return new SiegeTypeConfig(3, 50, 30, 2.0, 5000, 100);
+-        }
++    public static SiegeConfig fromConfig(org.bukkit.configuration.ConfigurationSection section) {
++      if (section == null) {
++        return defaults();
++      }
++      return new SiegeConfig(
++          section.getInt("max-siege-per-nation", 5),
++          section.getInt("min-crew-size", 5),
++          section.getInt("max-crew-size", 50),
++          section.getLong("deployment-cooldown-seconds", 300));
++    }
++  }
++
++  /** 获取配置 */
++  SiegeConfig getConfig();
++
++  /** 获取攻城器械类型配置 */
++  SiegeTypeConfig getTypeConfig(SiegeType type);
++
++  /**
++   * 创建攻城器械
++   *
++   * @param nationId 国家ID
++   * @param type 器械类型
++   * @param crewSize 船员数量
++   * @param location 部署位置
++   * @return 创建的攻城器械
++   */
++  SiegeUnit createSiege(
++      java.util.UUID nationId, SiegeType type, int crewSize, org.bukkit.Location location);
++
++  /**
++   * 部署攻城器械到目标位置
++   *
++   * @param siegeId 攻城器械ID
++   * @param targetLocation 目标位置
++   */
++  void deploySiege(java.util.UUID siegeId, org.bukkit.Location targetLocation);
++
++  /**
++   * 启动攻城
++   *
++   * @param siegeId 攻城器械ID
++   * @param targetWallId 目标城墙ID
++   */
++  SiegeResult startSiege(java.util.UUID siegeId, java.util.UUID targetWallId);
++
++  /**
++   * 攻城器械开火
++   *
++   * @param siegeId 攻城器械ID
++   * @param targetLocation 目标位置
++   * @return 造成的伤害
++   */
++  double fireSiege(java.util.UUID siegeId, org.bukkit.Location targetLocation);
++
++  /**
++   * 修复攻城器械
++   *
++   * @param siegeId 攻城器械ID
++   * @param repairAmount 修复量
++   */
++  void repairSiege(java.util.UUID siegeId, double repairAmount);
++
++  /**
++   * 解散攻城器械
++   *
++   * @param siegeId 攻城器械ID
++   */
++  void disbandSiege(java.util.UUID siegeId);
++
++  /**
++   * 获取攻城器械
++   *
++   * @param siegeId 攻城器械ID
++   * @return 攻城器械（如果存在）
++   */
++  java.util.Optional<SiegeUnit> getSiege(java.util.UUID siegeId);
++
++  /**
++   * 获取国家的所有攻城器械
++   *
++   * @param nationId 国家ID
++   * @return 攻城器械列表
++   */
++  java.util.List<SiegeUnit> getNationSieges(java.util.UUID nationId);
++
++  /**
++   * 获取某位置附近的攻城器械
++   *
++   * @param location 位置
++   * @param radius 半径
++   * @return 攻城器械列表
++   */
++  java.util.List<SiegeUnit> getSiegesNear(org.bukkit.Location location, double radius);
++
++  /**
++   * 创建/注册城墙
++   *
++   * @param location 位置
++   * @param nationId 所属国家ID
++   * @param type 城墙类型
++   * @return 城墙数据
++   */
++  WallData createWall(org.bukkit.Location location, java.util.UUID nationId, WallType type);
++
++  /**
++   * 获取城墙
++   *
++   * @param wallId 城墙ID
++   * @return 城墙数据
++   */
++  java.util.Optional<WallData> getWall(java.util.UUID wallId);
++
++  /**
++   * 获取某位置最近的城墙
++   *
++   * @param location 位置
++   * @param maxDistance 最大距离
++   * @return 城墙数据
++   */
++  java.util.Optional<WallData> getNearestWall(org.bukkit.Location location, double maxDistance);
++
++  /**
++   * 修复城墙
++   *
++   * @param wallId 城墙ID
++   * @param repairAmount 修复量
++   */
++  void repairWall(java.util.UUID wallId, double repairAmount);
++
++  /**
++   * 重新装载攻城器械弹药
++   *
++   * @param siegeId 攻城器械ID
++   * @param amount 弹药数量
++   */
++  void reloadSiege(java.util.UUID siegeId, int amount);
++
++  /**
++   * 移动攻城器械到新位置
++   *
++   * @param siegeId 攻城器械ID
++   * @param targetLocation 目标位置
++   */
++  void moveSiege(java.util.UUID siegeId, org.bukkit.Location targetLocation);
++
++  /**
++   * 让攻城器械撤退
++   *
++   * @param siegeId 攻城器械ID
++   */
++  void retreatSiege(java.util.UUID siegeId);
++
++  /**
++   * 检查攻城器械部署冷却
++   *
++   * @param nationId 国家ID
++   * @return 是否可以部署
++   */
++  boolean canDeploy(java.util.UUID nationId);
++
++  /**
++   * 获取部署冷却剩余时间（秒）
++   *
++   * @param nationId 国家ID
++   * @return 剩余时间，0表示可以部署
++   */
++  long getDeploymentCooldownRemaining(java.util.UUID nationId);
++
++  /** 获取攻城器械类型信息 */
++  record SiegeTypeConfig(
++      int maxPerType,
++      int effectiveRange,
++      double baseDamage,
++      double siegeDamageMultiplier,
++      int constructionCost,
++      int maintenanceCostPerHour) {
++    public static SiegeTypeConfig defaults() {
++      return new SiegeTypeConfig(3, 50, 30, 2.0, 5000, 100);
+     }
++  }
+
+-    /**
+-     * 保存所有数据
+-     */
+-    void saveAll();
++  /** 保存所有数据 */
++  void saveAll();
+
+-    /**
+-     * 关闭服务
+-     */
+-    void shutdown();
++  /** 关闭服务 */
++  void shutdown();
+ }
+diff --git a/src/main/java/dev/starcore/starcore/module/army/siege/SiegeServiceImpl.java b/src/main/java/dev/starcore/starcore/module/army/siege/SiegeServiceImpl.java
+index 985b5e14..1b46be21 100644
+--- a/src/main/java/dev/starcore/starcore/module/army/siege/SiegeServiceImpl.java
++++ b/src/main/java/dev/starcore/starcore/module/army/siege/SiegeServiceImpl.java
+@@ -2,8 +2,12 @@ package dev.starcore.starcore.module.army.siege;
+
+ import dev.starcore.starcore.core.persistence.PersistenceService;
+ import dev.starcore.starcore.foundation.message.MessageService;
++import dev.starcore.starcore.module.army.MilitarySupplyAuthority;
++import dev.starcore.starcore.module.army.MilitarySupplyLedger;
++import dev.starcore.starcore.module.army.MilitarySupplyService;
+ import dev.starcore.starcore.module.army.siege.event.*;
+ import dev.starcore.starcore.module.army.siege.model.*;
++import dev.starcore.starcore.module.city.CityService;
+ import dev.starcore.starcore.module.nation.NationService;
+ import dev.starcore.starcore.module.nation.model.NationId;
+ import dev.starcore.starcore.module.treasury.TreasuryService;
+@@ -11,6 +15,7 @@ import java.math.BigDecimal;
+ import java.util.*;
+ import java.util.Optional;
+ import java.util.concurrent.ConcurrentHashMap;
++import java.util.function.Supplier;
+ import java.util.stream.Collectors;
+ import org.bukkit.Location;
+ import org.bukkit.plugin.Plugin;
+@@ -29,6 +34,10 @@ public final class SiegeServiceImpl implements SiegeService {
+   private final Map<SiegeType, SiegeTypeConfig> typeConfigs;
+   private final MessageService messages;
+   private final PersistenceService persistenceService;
++  private final MilitarySupplyLedger physicalSupply =
++      new MilitarySupplyLedger(MilitarySupplyService.Kind.SIEGE);
++  private final Properties unparsedSiegeRecords = new Properties();
++  private final Supplier<CityService> supplyCities;
+
+   // 所有攻城器械
+   private final ConcurrentHashMap<UUID, SiegeUnit> sieges = new ConcurrentHashMap<>();
+@@ -51,6 +60,27 @@ public final class SiegeServiceImpl implements SiegeService {
+       Map<SiegeType, SiegeTypeConfig> typeConfigs,
+       MessageService messages,
+       PersistenceService persistenceService) {
++    this(
++        plugin,
++        nationService,
++        treasuryService,
++        config,
++        typeConfigs,
++        messages,
++        persistenceService,
++        () -> null);
++  }
++
++  public SiegeServiceImpl(
++      Plugin plugin,
++      NationService nationService,
++      TreasuryService treasuryService,
++      SiegeConfig config,
++      Map<SiegeType, SiegeTypeConfig> typeConfigs,
++      MessageService messages,
++      PersistenceService persistenceService,
++      Supplier<CityService> supplyCities) {
++    this.supplyCities = Objects.requireNonNull(supplyCities);
+     this.plugin = plugin;
+     this.nationService = nationService;
+     this.treasuryService = treasuryService;
+@@ -61,6 +91,7 @@ public final class SiegeServiceImpl implements SiegeService {
+
+     // 加载持久化数据
+     if (persistenceService != null) {
++      persistenceService.enableReceiptProtection(PERSISTENCE_NAMESPACE, SIEGE_STATE_FILE);
+       loadData();
+     }
+
+@@ -81,6 +112,7 @@ public final class SiegeServiceImpl implements SiegeService {
+
+   /** 创建攻城器械 */
+   public SiegeUnit createSiege(UUID nationId, SiegeType type, int crewSize, Location location) {
++    physicalSupply.requireReady();
+     // 检查限制
+     Set<UUID> nationSiegeIds = nationSieges.getOrDefault(nationId, Collections.emptySet());
+     if (nationSiegeIds.size() >= config.maxSiegePerNation()) {
+@@ -136,6 +168,7 @@ public final class SiegeServiceImpl implements SiegeService {
+
+   /** 部署攻城器械 */
+   public void deploySiege(UUID siegeId, Location targetLocation) {
++    physicalSupply.requireReady();
+     SiegeUnit siege = sieges.get(siegeId);
+     if (siege == null) {
+       throw new IllegalArgumentException("Siege not found");
+@@ -166,6 +199,7 @@ public final class SiegeServiceImpl implements SiegeService {
+
+   /** 开始攻城 */
+   public SiegeResult startSiege(UUID siegeId, UUID targetWallId) {
++    physicalSupply.requireReady();
+     SiegeUnit siege = sieges.get(siegeId);
+     if (siege == null) {
+       return SiegeResult.failed(SiegeResult.SiegeResultType.INVALID_TARGET, "攻城器械不存在!");
+@@ -208,6 +242,7 @@ public final class SiegeServiceImpl implements SiegeService {
+
+   /** 攻城器械开火 */
+   public double fireSiege(UUID siegeId, Location targetLocation) {
++    physicalSupply.requireReady();
+     SiegeUnit siege = sieges.get(siegeId);
+     if (siege == null) {
+       throw new IllegalArgumentException("Siege not found");
+@@ -304,6 +339,7 @@ public final class SiegeServiceImpl implements SiegeService {
+
+   /** 修复攻城器械 */
+   public void repairSiege(UUID siegeId, double repairAmount) {
++    physicalSupply.requireReady();
+     SiegeUnit siege = sieges.get(siegeId);
+     if (siege == null) {
+       throw new IllegalArgumentException("Siege not found");
+@@ -315,6 +351,7 @@ public final class SiegeServiceImpl implements SiegeService {
+
+   /** 补充攻城器械弹药 */
+   public void reloadSiege(UUID siegeId, int amount) {
++    physicalSupply.requireReady();
+     SiegeUnit siege = sieges.get(siegeId);
+     if (siege == null) {
+       throw new IllegalArgumentException("Siege not found");
+@@ -329,6 +366,7 @@ public final class SiegeServiceImpl implements SiegeService {
+
+   /** 移动攻城器械 */
+   public void moveSiege(UUID siegeId, Location targetLocation) {
++    physicalSupply.requireReady();
+     SiegeUnit siege = sieges.get(siegeId);
+     if (siege == null) {
+       throw new IllegalArgumentException("Siege not found");
+@@ -347,6 +385,7 @@ public final class SiegeServiceImpl implements SiegeService {
+
+   /** 撤退攻城器械 */
+   public void retreatSiege(UUID siegeId) {
++    physicalSupply.requireReady();
+     SiegeUnit siege = sieges.get(siegeId);
+     if (siege == null) {
+       throw new IllegalArgumentException("Siege not found");
+@@ -361,6 +400,7 @@ public final class SiegeServiceImpl implements SiegeService {
+
+   /** 解散攻城器械 */
+   public void disbandSiege(UUID siegeId) {
++    physicalSupply.requireReady();
+     SiegeUnit siege = sieges.remove(siegeId);
+     if (siege != null) {
+       Set<UUID> nationSiegeIds = nationSieges.get(siege.nationId());
+@@ -390,15 +430,18 @@ public final class SiegeServiceImpl implements SiegeService {
+   // ==================== 攻城器械查询 ====================
+
+   public Optional<SiegeUnit> getSiege(UUID siegeId) {
++    physicalSupply.requireReady();
+     return Optional.ofNullable(sieges.get(siegeId));
+   }
+
+   public List<SiegeUnit> getNationSieges(UUID nationId) {
++    physicalSupply.requireReady();
+     Set<UUID> siegeIds = nationSieges.getOrDefault(nationId, Collections.emptySet());
+     return siegeIds.stream().map(sieges::get).filter(Objects::nonNull).collect(Collectors.toList());
+   }
+
+   public List<SiegeUnit> getSiegesNear(Location location, double radius) {
++    physicalSupply.requireReady();
+     return sieges.values().stream()
+         .filter(siege -> siege.location().getWorld().equals(location.getWorld()))
+         .filter(siege -> siege.location().distanceSquared(location) <= radius * radius)
+@@ -501,6 +544,7 @@ public final class SiegeServiceImpl implements SiegeService {
+   }
+
+   private void updateSiege(SiegeUnit siege) {
++    if (!physicalSupply.ready()) return;
+     // 攻城状态下自动攻击
+     if (siege.isBesieging()) {
+       performSiegeAttack(siege.id());
+@@ -525,8 +569,10 @@ public final class SiegeServiceImpl implements SiegeService {
+     try {
+       var props = persistenceService.loadProperties(PERSISTENCE_NAMESPACE, SIEGE_STATE_FILE);
+       if (props == null) return;
++      physicalSupply.restore(props);
+       SiegeStateCodec codec = new SiegeStateCodec();
+       for (String key : props.stringPropertyNames()) {
++        if (key.equals(MilitarySupplyLedger.KEY)) continue;
+         try {
+           SiegeUnit siege = codec.decode(props.getProperty(key));
+           sieges.put(siege.id(), siege);
+@@ -534,10 +580,12 @@ public final class SiegeServiceImpl implements SiegeService {
+               .computeIfAbsent(siege.nationId(), k -> ConcurrentHashMap.newKeySet())
+               .add(siege.id());
+         } catch (Exception e) {
++          unparsedSiegeRecords.setProperty(key, props.getProperty(key));
+           plugin.getLogger().warning("Failed to load siege: " + e.getMessage());
+         }
+       }
+     } catch (Exception e) {
++      physicalSupply.poison();
+       plugin.getLogger().warning("Failed to load sieges: " + e.getMessage());
+     }
+
+@@ -562,10 +610,12 @@ public final class SiegeServiceImpl implements SiegeService {
+     plugin.getLogger().info("Loaded " + sieges.size() + " sieges and " + walls.size() + " walls");
+   }
+
+-  public void saveAll() {
+-    if (persistenceService == null) return;
++  public synchronized void saveAll() {
++    if (persistenceService == null || !physicalSupply.ready()) return;
+
+     var siegeProps = new Properties();
++    siegeProps.putAll(unparsedSiegeRecords);
++    physicalSupply.appendTo(siegeProps, null);
+     SiegeStateCodec siegeCodec = new SiegeStateCodec();
+     for (SiegeUnit siege : sieges.values()) {
+       siegeProps.setProperty(siege.id().toString(), siegeCodec.encode(siege));
+@@ -581,9 +631,11 @@ public final class SiegeServiceImpl implements SiegeService {
+   }
+
+   private void persistSiege(SiegeUnit siege) {
++    physicalSupply.requireReady();
+     if (persistenceService == null) return;
+
+     var props = persistenceService.loadProperties(PERSISTENCE_NAMESPACE, SIEGE_STATE_FILE);
++    physicalSupply.appendTo(props, null);
+     props.setProperty(siege.id().toString(), new SiegeStateCodec().encode(siege));
+     persistenceService.saveProperties(PERSISTENCE_NAMESPACE, SIEGE_STATE_FILE, props);
+   }
+@@ -597,13 +649,109 @@ public final class SiegeServiceImpl implements SiegeService {
+   }
+
+   private void removePersistedSiege(UUID siegeId) {
++    physicalSupply.requireReady();
+     if (persistenceService == null) return;
+
+     var props = persistenceService.loadProperties(PERSISTENCE_NAMESPACE, SIEGE_STATE_FILE);
++    physicalSupply.appendTo(props, null);
+     props.remove(siegeId.toString());
+     persistenceService.saveProperties(PERSISTENCE_NAMESPACE, SIEGE_STATE_FILE, props);
+   }
+
++  @Override
++  public synchronized Optional<MilitarySupplyService.Target> physicalSupplyTarget(UUID id) {
++    physicalSupplyThread();
++    physicalSupply.requireReady();
++    SiegeUnit unit = sieges.get(id);
++    if (unit == null
++        || !unit.isAlive()
++        || unit.location() == null
++        || unit.location().getWorld() == null) return Optional.empty();
++    return Optional.of(
++        new MilitarySupplyService.Target(
++            MilitarySupplyService.Kind.SIEGE,
++            unit.id(),
++            NationId.of(unit.nationId()),
++            unit.createdAt().toEpochMilli(),
++            supplyPosition(unit.location()),
++            unit.ammunition(),
++            100,
++            unit.state().name()));
++  }
++
++  @Override
++  public synchronized Optional<MilitarySupplyService.Receipt> physicalSupplyReceipt(String id) {
++    physicalSupplyThread();
++    return physicalSupply.receipt(id);
++  }
++
++  @Override
++  public synchronized MilitarySupplyService.Receipt commitPhysicalSupply(
++      MilitarySupplyService.Request request, boolean cancel) {
++    physicalSupplyThread();
++    MilitarySupplyAuthority.requireFounder(plugin, nationService, request);
++    var existing = physicalSupply.existing(request);
++    if (existing.isPresent()) return existing.get();
++    if (persistenceService == null)
++      throw new IllegalStateException("Durable siege storage is required");
++    SiegeUnit current = null, next = null;
++    int before = 0, after = 0;
++    if (!cancel) {
++      MilitarySupplyAuthority.requireDepot(plugin, nationService, supplyCities.get(), request);
++      var target =
++          physicalSupplyTarget(request.targetId())
++              .orElseThrow(() -> new IllegalArgumentException("Siege is unavailable"));
++      if (!target.nation().equals(request.nation())
++          || target.createdAt() != request.targetCreatedAt()
++          || !target.position().equals(request.destination())
++          || request.units() > target.capacity() - target.stock())
++        throw new IllegalArgumentException(
++            "Siege identity, position or ammunition capacity changed");
++      current = sieges.get(target.id());
++      next = current.copy();
++      before = next.ammunition();
++      next.reload(request.units());
++      after = next.ammunition();
++    }
++    var receipt =
++        new MilitarySupplyService.Receipt(
++            request,
++            cancel
++                ? MilitarySupplyService.Outcome.CANCELLED
++                : MilitarySupplyService.Outcome.DELIVERED,
++            before,
++            after,
++            System.currentTimeMillis());
++    Properties props = new Properties();
++    props.putAll(unparsedSiegeRecords);
++    SiegeStateCodec codec = new SiegeStateCodec();
++    for (SiegeUnit unit : sieges.values()) {
++      SiegeUnit value = next != null && unit.id().equals(next.id()) ? next : unit;
++      props.setProperty(value.id().toString(), codec.encode(value));
++    }
++    physicalSupply.appendTo(props, receipt);
++    try {
++      persistenceService.savePropertiesAsync(PERSISTENCE_NAMESPACE, SIEGE_STATE_FILE, props).join();
++    } catch (RuntimeException failure) {
++      physicalSupply.poison();
++      throw new IllegalStateException("Military supply commit uncertain; reload required", failure);
++    }
++    if (next != null) current.restoreFrom(next);
++    physicalSupply.publish(receipt);
++    return receipt;
++  }
++
++  private MilitarySupplyService.Position supplyPosition(Location p) {
++    p.checkFinite();
++    return new MilitarySupplyService.Position(
++        p.getWorld().getUID(), p.getWorld().getName(), p.getBlockX(), p.getBlockY(), p.getBlockZ());
++  }
++
++  private void physicalSupplyThread() {
++    if (!plugin.getServer().isPrimaryThread())
++      throw new IllegalStateException("Military supplies require the Paper main thread");
++  }
++
+   public void shutdown() {
+     if (siegeUpdateTask != null) {
+       siegeUpdateTask.cancel();
+diff --git a/src/main/java/dev/starcore/starcore/module/army/siege/SiegeStateCodec.java b/src/main/java/dev/starcore/starcore/module/army/siege/SiegeStateCodec.java
+index c0a17c59..39f8b5b9 100644
+--- a/src/main/java/dev/starcore/starcore/module/army/siege/SiegeStateCodec.java
++++ b/src/main/java/dev/starcore/starcore/module/army/siege/SiegeStateCodec.java
+@@ -3,128 +3,134 @@ package dev.starcore.starcore.module.army.siege;
+ import dev.starcore.starcore.module.army.siege.model.SiegeState;
+ import dev.starcore.starcore.module.army.siege.model.SiegeType;
+ import dev.starcore.starcore.module.army.siege.model.SiegeUnit;
+-import org.bukkit.Location;
+-import org.bukkit.World;
+-
+ import java.time.Instant;
+ import java.util.UUID;
++import org.bukkit.Location;
++import org.bukkit.World;
+
+-/**
+- * 攻城器械状态编解码器
+- * 用于将 SiegeUnit 序列化为字符串以便持久化
+- */
++/** 攻城器械状态编解码器 用于将 SiegeUnit 序列化为字符串以便持久化 */
+ public final class SiegeStateCodec {
+
+-    /**
+-     * 编码为字符串格式
+-     * 格式: id|nationId|type|crewSize|health|morale|world|x|y|z|deployedWorld|deployedX|deployedY|deployedZ|state|ammunition|experience|createdAt|lastUpdated|siegeTarget
+-     */
+-    public String encode(SiegeUnit siege) {
+-        StringBuilder sb = new StringBuilder();
+-        sb.append(siege.id().toString()).append("|");
+-        sb.append(siege.nationId().toString()).append("|");
+-        sb.append(siege.type().name()).append("|");
+-        sb.append(siege.crewSize()).append("|");
+-        sb.append(siege.health()).append("|");
+-        sb.append(siege.crewMorale()).append("|");
+-        sb.append(siege.location().getWorld().getName()).append("|");
+-        sb.append(siege.location().getX()).append("|");
+-        sb.append(siege.location().getY()).append("|");
+-        sb.append(siege.location().getZ()).append("|");
+-
+-        // 部署位置
+-        if (siege.deployedLocation() != null) {
+-            sb.append(siege.deployedLocation().getWorld().getName()).append("|");
+-            sb.append(siege.deployedLocation().getX()).append("|");
+-            sb.append(siege.deployedLocation().getY()).append("|");
+-            sb.append(siege.deployedLocation().getZ()).append("|");
+-        } else {
+-            sb.append("null|null|null|null|");
+-        }
+-
+-        sb.append(siege.state().name()).append("|");
+-        sb.append(siege.ammunition()).append("|");
+-        sb.append(siege.siegeExperience()).append("|");
+-        sb.append(siege.createdAt().toEpochMilli()).append("|");
+-        sb.append(siege.lastUpdated().toEpochMilli()).append("|");
+-        sb.append(siege.siegeTarget() != null ? siege.siegeTarget().toString() : "null");
+-
+-        return sb.toString();
++  /**
++   * 编码为字符串格式 格式:
++   * id|nationId|type|crewSize|health|morale|world|x|y|z|deployedWorld|deployedX|deployedY|deployedZ|state|ammunition|experience|createdAt|lastUpdated|siegeTarget
++   */
++  public String encode(SiegeUnit siege) {
++    StringBuilder sb = new StringBuilder();
++    sb.append(siege.id().toString()).append("|");
++    sb.append(siege.nationId().toString()).append("|");
++    sb.append(siege.type().name()).append("|");
++    sb.append(siege.crewSize()).append("|");
++    sb.append(siege.health()).append("|");
++    sb.append(siege.crewMorale()).append("|");
++    sb.append(siege.location().getWorld().getName()).append("|");
++    sb.append(siege.location().getX()).append("|");
++    sb.append(siege.location().getY()).append("|");
++    sb.append(siege.location().getZ()).append("|");
++
++    // 部署位置
++    if (siege.deployedLocation() != null) {
++      sb.append(siege.deployedLocation().getWorld().getName()).append("|");
++      sb.append(siege.deployedLocation().getX()).append("|");
++      sb.append(siege.deployedLocation().getY()).append("|");
++      sb.append(siege.deployedLocation().getZ()).append("|");
++    } else {
++      sb.append("null|null|null|null|");
+     }
+
+-    /**
+-     * 从字符串解码
+-     */
+-    public SiegeUnit decode(String data) {
+-        String[] parts = data.split("\\|");
+-        if (parts.length < 19) {
+-            throw new IllegalArgumentException("Invalid siege data: " + data);
+-        }
+-
+-        int index = 0;
+-        UUID id = UUID.fromString(parts[index++]);
+-        UUID nationId = UUID.fromString(parts[index++]);
+-        SiegeType type = SiegeType.valueOf(parts[index++]);
+-        int crewSize = Integer.parseInt(parts[index++]);
+-        double health = Double.parseDouble(parts[index++]);
+-        double crewMorale = Double.parseDouble(parts[index++]);
+-
+-        // 位置
+-        World world = org.bukkit.Bukkit.getWorld(parts[index++]);
+-        double x = Double.parseDouble(parts[index++]);
+-        double y = Double.parseDouble(parts[index++]);
+-        double z = Double.parseDouble(parts[index++]);
+-        Location location = new Location(world, x, y, z);
+-
+-        // 部署位置
+-        Location deployedLocation = null;
+-        String deployedWorldName = parts[index++];
+-        if (!"null".equals(deployedWorldName)) {
+-            World deployedWorld = org.bukkit.Bukkit.getWorld(deployedWorldName);
+-            if (deployedWorld != null) {
+-                double dx = Double.parseDouble(parts[index++]);
+-                double dy = Double.parseDouble(parts[index++]);
+-                double dz = Double.parseDouble(parts[index++]);
+-                deployedLocation = new Location(deployedWorld, dx, dy, dz);
+-            } else {
+-                index += 3; // skip deployed coords
+-            }
+-        } else {
+-            index++; // skip x
+-            index++; // skip y
+-            index++; // skip z
+-        }
+-
+-        SiegeState state = SiegeState.valueOf(parts[index++]);
+-        int ammunition = Integer.parseInt(parts[index++]);
+-        int siegeExperience = Integer.parseInt(parts[index++]);
+-        Instant createdAt = Instant.ofEpochMilli(Long.parseLong(parts[index++]));
+-        Instant lastUpdated = Instant.ofEpochMilli(Long.parseLong(parts[index++]));
+-
+-        UUID siegeTarget = null;
+-        String targetStr = parts[index];
+-        if (!"null".equals(targetStr)) {
+-            siegeTarget = UUID.fromString(targetStr);
+-        }
++    sb.append(siege.state().name()).append("|");
++    sb.append(siege.ammunition()).append("|");
++    sb.append(siege.siegeExperience()).append("|");
++    sb.append(siege.createdAt().toEpochMilli()).append("|");
++    sb.append(siege.lastUpdated().toEpochMilli()).append("|");
++    sb.append(siege.siegeTarget() != null ? siege.siegeTarget().toString() : "null");
++
++    if (siege.location().getWorld().getUID() != null) {
++      sb.append("|").append(siege.location().getWorld().getUID());
++      sb.append("|")
++          .append(
++              siege.deployedLocation() == null
++                  ? "null"
++                  : siege.deployedLocation().getWorld().getUID());
++    }
++    return sb.toString();
++  }
++
++  /** 从字符串解码 */
++  public SiegeUnit decode(String data) {
++    String[] parts = data.split("\\|");
++    if (parts.length != 20 && parts.length != 22) {
++      throw new IllegalArgumentException("Invalid siege data: " + data);
++    }
+
+-        // 创建 SiegeUnit 并设置所有字段
+-        SiegeUnit siege = new SiegeUnit(
+-            id, nationId, type, crewSize, health, crewMorale,
+-            location, deployedLocation, state, ammunition, siegeExperience, createdAt
+-        );
+-        // 手动设置 lastUpdated（因为构造函数会自动设置）
+-        try {
+-            var field = SiegeUnit.class.getDeclaredField("lastUpdated");
+-            field.setAccessible(true);
+-            field.set(siege, lastUpdated);
+-        } catch (NoSuchFieldException | IllegalAccessException e) {
+-            // 字段不存在或无法访问，忽略
+-        }
++    int index = 0;
++    UUID id = UUID.fromString(parts[index++]);
++    UUID nationId = UUID.fromString(parts[index++]);
++    SiegeType type = SiegeType.valueOf(parts[index++]);
++    int crewSize = Integer.parseInt(parts[index++]);
++    double health = Double.parseDouble(parts[index++]);
++    double crewMorale = Double.parseDouble(parts[index++]);
++
++    // 位置
++    World world = org.bukkit.Bukkit.getWorld(parts[index++]);
++    if (world == null || (parts.length == 22 && !UUID.fromString(parts[20]).equals(world.getUID())))
++      throw new IllegalArgumentException("Siege world is missing or has a different identity");
++    double x = Double.parseDouble(parts[index++]);
++    double y = Double.parseDouble(parts[index++]);
++    double z = Double.parseDouble(parts[index++]);
++    Location location = new Location(world, x, y, z);
++
++    // 部署位置
++    Location deployedLocation = null;
++    String deployedWorldName = parts[index++];
++    if (!"null".equals(deployedWorldName)) {
++      World deployedWorld = org.bukkit.Bukkit.getWorld(deployedWorldName);
++      if (deployedWorld == null
++          || (parts.length == 22 && !UUID.fromString(parts[21]).equals(deployedWorld.getUID())))
++        throw new IllegalArgumentException("Deployed siege world is missing or changed");
++      if (deployedWorld != null) {
++        double dx = Double.parseDouble(parts[index++]);
++        double dy = Double.parseDouble(parts[index++]);
++        double dz = Double.parseDouble(parts[index++]);
++        deployedLocation = new Location(deployedWorld, dx, dy, dz);
++      } else {
++        index += 3; // skip deployed coords
++      }
++    } else {
++      index++; // skip x
++      index++; // skip y
++      index++; // skip z
++    }
+
+-        if (siegeTarget != null) {
+-            siege.setSiegeTarget(siegeTarget);
+-        }
++    SiegeState state = SiegeState.valueOf(parts[index++]);
++    int ammunition = Integer.parseInt(parts[index++]);
++    int siegeExperience = Integer.parseInt(parts[index++]);
++    Instant createdAt = Instant.ofEpochMilli(Long.parseLong(parts[index++]));
++    Instant lastUpdated = Instant.ofEpochMilli(Long.parseLong(parts[index++]));
+
+-        return siege;
++    UUID siegeTarget = null;
++    String targetStr = parts[index];
++    if (!"null".equals(targetStr)) {
++      siegeTarget = UUID.fromString(targetStr);
+     }
+-}
+\ No newline at end of file
++
++    // 创建 SiegeUnit 并设置所有字段
++    SiegeUnit siege =
++        new SiegeUnit(
++            id,
++            nationId,
++            type,
++            crewSize,
++            health,
++            crewMorale,
++            location,
++            deployedLocation,
++            state,
++            ammunition,
++            siegeExperience,
++            createdAt);
++    siege.restoreMetadata(lastUpdated, siegeTarget);
++
++    return siege;
++  }
++}
+diff --git a/src/main/java/dev/starcore/starcore/module/army/siege/model/SiegeUnit.java b/src/main/java/dev/starcore/starcore/module/army/siege/model/SiegeUnit.java
+index 2a1f4522..f33139b1 100644
+--- a/src/main/java/dev/starcore/starcore/module/army/siege/model/SiegeUnit.java
++++ b/src/main/java/dev/starcore/starcore/module/army/siege/model/SiegeUnit.java
+@@ -125,6 +125,50 @@ public final class SiegeUnit {
+     return siegeTarget;
+   }
+
++  public SiegeUnit copy() {
++    SiegeUnit copy =
++        new SiegeUnit(
++            id,
++            nationId,
++            type,
++            crewSize,
++            health,
++            crewMorale,
++            location.clone(),
++            deployedLocation == null ? null : deployedLocation.clone(),
++            state,
++            ammunition,
++            siegeExperience,
++            createdAt);
++    copy.lastUpdated = lastUpdated;
++    copy.siegeTarget = siegeTarget;
++    return copy;
++  }
++
++  public void restoreFrom(SiegeUnit snapshot) {
++    if (!id.equals(snapshot.id)
++        || !nationId.equals(snapshot.nationId)
++        || type != snapshot.type
++        || !createdAt.equals(snapshot.createdAt))
++      throw new IllegalArgumentException("Snapshot belongs to a different siege unit");
++    crewSize = snapshot.crewSize;
++    health = snapshot.health;
++    crewMorale = snapshot.crewMorale;
++    location = snapshot.location.clone();
++    deployedLocation = snapshot.deployedLocation == null ? null : snapshot.deployedLocation.clone();
++    state = snapshot.state;
++    ammunition = snapshot.ammunition;
++    siegeExperience = snapshot.siegeExperience;
++    lastUpdated = snapshot.lastUpdated;
++    siegeTarget = snapshot.siegeTarget;
++  }
++
++  /** Restores durable metadata without changing the recorded update time. */
++  public void restoreMetadata(Instant updated, UUID target) {
++    lastUpdated = Objects.requireNonNull(updated);
++    siegeTarget = target;
++  }
++
+   // ==================== Setters ====================
+
+   /** 设置攻城目标 */
+diff --git a/src/main/java/dev/starcore/starcore/module/army/storage/ArmyStateCodec.java b/src/main/java/dev/starcore/starcore/module/army/storage/ArmyStateCodec.java
+index f9533120..ea20d14b 100644
+--- a/src/main/java/dev/starcore/starcore/module/army/storage/ArmyStateCodec.java
++++ b/src/main/java/dev/starcore/starcore/module/army/storage/ArmyStateCodec.java
+@@ -33,6 +33,8 @@ public final class ArmyStateCodec {
+     Location loc = army.location();
+     JsonObject locJson = new JsonObject();
+     locJson.addProperty("world", loc.getWorld().getName());
++    if (loc.getWorld().getUID() != null)
++      locJson.addProperty("worldId", loc.getWorld().getUID().toString());
+     locJson.addProperty("x", loc.getX());
+     locJson.addProperty("y", loc.getY());
+     locJson.addProperty("z", loc.getZ());
+@@ -63,8 +65,10 @@ public final class ArmyStateCodec {
+     JsonObject locJson = obj.getAsJsonObject("location");
+     String worldName = locJson.get("world").getAsString();
+     World world = Bukkit.getWorld(worldName);
+-    if (world == null) {
+-      world = Bukkit.getWorlds().get(0); // 默认世界
++    if (world == null
++        || (locJson.has("worldId")
++            && !UUID.fromString(locJson.get("worldId").getAsString()).equals(world.getUID()))) {
++      throw new IllegalArgumentException("Army world is missing or has a different identity");
+     }
+     Location location =
+         new Location(
+diff --git a/src/main/java/dev/starcore/starcore/war/BattlefieldService.java b/src/main/java/dev/starcore/starcore/war/BattlefieldService.java
+index 6dba2d7d..211e37c2 100644
+--- a/src/main/java/dev/starcore/starcore/war/BattlefieldService.java
++++ b/src/main/java/dev/starcore/starcore/war/BattlefieldService.java
+@@ -216,6 +216,57 @@ public final class BattlefieldService {
+     return supplyLines.find(supplyLineId);
+   }
+
++  /**
++   * Captures one exact supply line without scanning armies, cities or loaded chunks. A snapshot is
++   * an observation only, not permission to mutate its underlying war or territorial state.
++   */
++  public Optional<SupplyContextSnapshot> supplyContext(UUID lineId) {
++    if (!plugin.getServer().isPrimaryThread())
++      throw new IllegalStateException("Supply context capture requires the Paper main thread");
++    SupplyLine line = supplyLines.find(Objects.requireNonNull(lineId)).orElse(null);
++    if (line == null) return Optional.empty();
++    Battlefield field = battlefields.find(line.battlefieldId()).orElse(null);
++    War war = warService.getWar(line.warId()).orElse(null);
++    if (field == null || war == null || !field.warId().equals(line.warId()))
++      return Optional.empty();
++    if (war.aggressorAllies().size() > 63 || war.defenderAllies().size() > 63)
++      throw new IllegalStateException("Supply context participant limit exceeded");
++    Set<NationId> attackers = new HashSet<>(war.aggressorAllies());
++    attackers.add(war.aggressor());
++    Set<NationId> defenders = new HashSet<>(war.defenderAllies());
++    defenders.add(war.defender());
++    return Optional.of(
++        new SupplyContextSnapshot(
++            1,
++            line.id(),
++            line.warId(),
++            field.id(),
++            System.currentTimeMillis(),
++            supplySite(line.start()),
++            supplySite(line.end()),
++            line.capacity(),
++            line.currentSupply(),
++            line.efficiency(),
++            line.status().name(),
++            line.isDisrupted(),
++            supplySite(field.center()),
++            field.radius(),
++            field.controller(),
++            war.status().isCombatAllowed(),
++            attackers,
++            defenders));
++  }
++
++  private SupplyContextSnapshot.Site supplySite(Location location) {
++    if (location == null || location.getWorld() == null)
++      throw new IllegalStateException("Supply context world unavailable");
++    var world = location.getWorld();
++    if (plugin.getServer().getWorld(world.getUID()) != world)
++      throw new IllegalStateException("Supply context world identity changed");
++    return new SupplyContextSnapshot.Site(
++        world.getUID(), world.getName(), location.getX(), location.getY(), location.getZ());
++  }
++
+   /** 获取战场的补给线 */
+   public List<SupplyLine> getSupplyLinesInBattlefield(UUID battlefieldId) {
+     return supplyLines.ofBattlefield(battlefieldId);
+diff --git a/src/main/java/dev/starcore/starcore/war/SupplyContextSnapshot.java b/src/main/java/dev/starcore/starcore/war/SupplyContextSnapshot.java
+new file mode 100644
+index 00000000..e3c5e95c
+--- /dev/null
++++ b/src/main/java/dev/starcore/starcore/war/SupplyContextSnapshot.java
+@@ -0,0 +1,70 @@
++package dev.starcore.starcore.war;
++
++import dev.starcore.starcore.module.nation.model.NationId;
++import java.util.*;
++
++/** Detached, bounded view of one authoritative war supply line and its battlefield. */
++public record SupplyContextSnapshot(
++    int schema,
++    UUID lineId,
++    UUID warId,
++    UUID battlefieldId,
++    long capturedAt,
++    Site start,
++    Site end,
++    int capacity,
++    int stock,
++    double efficiency,
++    String lineStatus,
++    boolean disrupted,
++    Site battlefieldCenter,
++    int battlefieldRadius,
++    NationId controller,
++    boolean combatAllowed,
++    Set<NationId> attackers,
++    Set<NationId> defenders) {
++  public record Site(UUID worldId, String worldName, double x, double y, double z) {
++    public Site {
++      Objects.requireNonNull(worldId);
++      Objects.requireNonNull(worldName);
++      if (worldName.isBlank()
++          || worldName.length() > 128
++          || !Double.isFinite(x)
++          || !Double.isFinite(y)
++          || !Double.isFinite(z)
++          || Math.abs(x) > 30_000_000
++          || Math.abs(z) > 30_000_000
++          || Math.abs(y) > 30_000_000)
++        throw new IllegalArgumentException("Invalid supply context site");
++    }
++  }
++
++  public SupplyContextSnapshot {
++    Objects.requireNonNull(lineId);
++    Objects.requireNonNull(warId);
++    Objects.requireNonNull(battlefieldId);
++    Objects.requireNonNull(start);
++    Objects.requireNonNull(end);
++    Objects.requireNonNull(battlefieldCenter);
++    Objects.requireNonNull(lineStatus);
++    Objects.requireNonNull(attackers);
++    Objects.requireNonNull(defenders);
++    if (schema != 1
++        || capturedAt < 0
++        || capacity < 0
++        || stock < 0
++        || stock > capacity
++        || !Double.isFinite(efficiency)
++        || efficiency < 0
++        || efficiency > 1
++        || battlefieldRadius < 0
++        || attackers.isEmpty()
++        || defenders.isEmpty()
++        || attackers.size() > 64
++        || defenders.size() > 64
++        || !Collections.disjoint(attackers, defenders))
++      throw new IllegalArgumentException("Invalid supply context snapshot");
++    attackers = Set.copyOf(attackers);
++    defenders = Set.copyOf(defenders);
++  }
++}
+diff --git a/src/test/java/dev/starcore/starcore/core/persistence/ReceiptPropertiesTest.java b/src/test/java/dev/starcore/starcore/core/persistence/ReceiptPropertiesTest.java
+new file mode 100644
+index 00000000..12a85b44
+--- /dev/null
++++ b/src/test/java/dev/starcore/starcore/core/persistence/ReceiptPropertiesTest.java
+@@ -0,0 +1,93 @@
++package dev.starcore.starcore.core.persistence;
++
++import static org.assertj.core.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++import dev.starcore.starcore.core.scheduler.StarCoreScheduler;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.Properties;
++import java.util.logging.Logger;
++import org.bukkit.plugin.java.JavaPlugin;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++class ReceiptPropertiesTest {
++  @TempDir Path directory;
++
++  @Test
++  void legacyAdoptionAndQueuedStateAndReceiptCommitReloadTogether() throws Exception {
++    JavaPlugin plugin = mock(JavaPlugin.class);
++    when(plugin.getDataFolder()).thenReturn(directory.toFile());
++    when(plugin.getLogger()).thenReturn(Logger.getAnonymousLogger());
++    StarCoreScheduler scheduler = new StarCoreScheduler(plugin, 1, 1);
++    PersistenceService persistence = new PersistenceService(plugin, scheduler);
++    persistence.start();
++    try {
++      Properties legacy = state("40", null);
++      persistence.saveProperties("army", "armies.dat", legacy);
++      persistence.enableReceiptProtection("army", "armies.dat");
++      assertThat(persistence.loadProperties("army", "armies.dat")).isEqualTo(legacy);
++      persistence.savePropertiesAsync("army", "armies.dat", state("50", "delivered-10"));
++      persistence.savePropertiesAsync("army", "armies.dat", state("47", "delivered-10")).join();
++      PersistenceService reloaded = new PersistenceService(plugin, scheduler);
++      reloaded.start();
++      reloaded.enableReceiptProtection("army", "armies.dat");
++      Properties restored = reloaded.loadProperties("army", "armies.dat");
++      assertThat(restored).isEqualTo(state("47", "delivered-10"));
++      restored.setProperty("stock", "46");
++      reloaded.saveProperties("army", "armies.dat", restored);
++      assertThat(reloaded.loadProperties("army", "armies.dat"))
++          .isEqualTo(state("46", "delivered-10"));
++    } finally {
++      persistence.stop();
++      scheduler.shutdownNow();
++    }
++  }
++
++  @Test
++  void corruptOrMissingPrimaryNeverRollsBackToPreReceiptBackup() throws Exception {
++    Path file = directory.resolve("armies.dat");
++    ReceiptProperties.write(file, state("40", null));
++    ReceiptProperties.write(file, state("50", "delivered-10"));
++    byte[] current = Files.readAllBytes(file),
++        backup = Files.readAllBytes(AtomicFilePersistence.backup(file));
++    for (String corrupt :
++        new String[] {
++          "stock=40\n",
++          "stock=\\u12",
++          Files.readString(file).replace("stock=50", "stock=40"),
++          Files.readString(file) + "\nstock=50\n"
++        }) {
++      Files.writeString(file, corrupt);
++      assertThatThrownBy(() -> ReceiptProperties.load(file))
++          .isInstanceOfAny(java.io.IOException.class, IllegalArgumentException.class);
++      assertThat(Files.readString(file)).isEqualTo(corrupt);
++      assertThat(Files.readAllBytes(AtomicFilePersistence.backup(file))).isEqualTo(backup);
++    }
++    Files.delete(file);
++    assertThatThrownBy(() -> ReceiptProperties.load(file)).hasMessageContaining("missing");
++    Files.write(file, current);
++    assertThat(ReceiptProperties.load(file)).isEqualTo(state("50", "delivered-10"));
++  }
++
++  @Test
++  void interruptedFirstCommitAndPartialGuardRequireVerification() throws Exception {
++    Path file = directory.resolve("sieges.dat");
++    assertThat(ReceiptProperties.load(file)).isEmpty();
++    Files.writeString(AtomicFilePersistence.temp(file), "stock=50\n");
++    assertThatThrownBy(() -> ReceiptProperties.load(file)).hasMessageContaining("missing");
++    Files.delete(AtomicFilePersistence.temp(file));
++    Path guard = file.resolveSibling("sieges.dat.receipted");
++    Files.writeString(AtomicFilePersistence.temp(guard), "partial");
++    assertThatThrownBy(() -> ReceiptProperties.load(file)).hasMessageContaining("guard");
++    assertThat(AtomicFilePersistence.temp(guard)).exists();
++  }
++
++  private static Properties state(String stock, String receipt) {
++    Properties properties = new Properties();
++    properties.setProperty("stock", stock);
++    if (receipt != null) properties.setProperty("receipt", receipt);
++    return properties;
++  }
++}
+diff --git a/src/test/java/dev/starcore/starcore/module/army/MilitarySupplyServiceTest.java b/src/test/java/dev/starcore/starcore/module/army/MilitarySupplyServiceTest.java
+new file mode 100644
+index 00000000..8bb2a39f
+--- /dev/null
++++ b/src/test/java/dev/starcore/starcore/module/army/MilitarySupplyServiceTest.java
+@@ -0,0 +1,598 @@
++package dev.starcore.starcore.module.army;
++
++import static org.assertj.core.api.Assertions.*;
++import static org.mockito.ArgumentMatchers.*;
++import static org.mockito.Mockito.*;
++
++import dev.starcore.starcore.core.persistence.PersistenceService;
++import dev.starcore.starcore.core.scheduler.StarCoreScheduler;
++import dev.starcore.starcore.foundation.message.MessageService;
++import dev.starcore.starcore.foundation.territory.model.TerritoryClaim;
++import dev.starcore.starcore.module.army.MilitarySupplyService.*;
++import dev.starcore.starcore.module.army.battle.BattleCalculator;
++import dev.starcore.starcore.module.army.model.*;
++import dev.starcore.starcore.module.army.siege.*;
++import dev.starcore.starcore.module.army.siege.model.*;
++import dev.starcore.starcore.module.city.CityService;
++import dev.starcore.starcore.module.city.model.City;
++import dev.starcore.starcore.module.nation.NationService;
++import dev.starcore.starcore.module.nation.model.*;
++import dev.starcore.starcore.module.treasury.TreasuryService;
++import java.math.BigDecimal;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.*;
++import java.util.concurrent.CompletableFuture;
++import java.util.logging.Logger;
++import org.bukkit.*;
++import org.bukkit.plugin.Plugin;
++import org.bukkit.plugin.PluginManager;
++import org.bukkit.plugin.java.JavaPlugin;
++import org.bukkit.scheduler.BukkitScheduler;
++import org.junit.jupiter.api.*;
++import org.junit.jupiter.api.io.TempDir;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.EnumSource;
++import org.mockito.MockedStatic;
++
++class MilitarySupplyServiceTest {
++  @TempDir Path directory;
++  Fixture f;
++
++  @BeforeEach
++  void setup() {
++    f = new Fixture();
++  }
++
++  @AfterEach
++  void close() {
++    f.close();
++  }
++
++  @ParameterizedTest
++  @EnumSource(Kind.class)
++  void sameFileCommitSurvivesConsumedSupplyAndRestartWithoutAnotherCredit(Kind kind) {
++    Request request = f.request(kind, 10);
++    int before = f.api.target(kind, request.targetId()).orElseThrow().stock();
++    clearInvocations(f.treasury);
++    Receipt receipt = f.api.deliver(request);
++    assertThat(receipt.outcome()).isEqualTo(Outcome.DELIVERED);
++    assertThat(receipt.before()).isEqualTo(before);
++    assertThat(receipt.after()).isEqualTo(before + 10);
++    assertThat(f.api.deliver(request)).isEqualTo(receipt);
++    verifyNoInteractions(f.treasury);
++    assertThat(f.stored(kind).getProperty(MilitarySupplyLedger.KEY))
++        .contains(request.transactionId());
++    f.consume(kind, 3);
++    f.save();
++    f.restart();
++    assertThat(f.api.target(kind, request.targetId()).orElseThrow().stock()).isEqualTo(before + 7);
++    assertThat(f.api.deliver(request)).isEqualTo(receipt);
++    assertThat(f.api.target(kind, request.targetId()).orElseThrow().stock()).isEqualTo(before + 7);
++    Request conflict = f.withUnits(request, 11);
++    assertThatThrownBy(() -> f.api.deliver(conflict)).hasMessageContaining("conflict");
++  }
++
++  @ParameterizedTest
++  @EnumSource(Kind.class)
++  void cancellationAndDeliveryAreMutuallyExclusiveEvenAfterDeletionAndRestart(Kind kind) {
++    Request q = f.request(kind, 10);
++    int before = f.api.target(kind, q.targetId()).orElseThrow().stock();
++    Receipt cancellation = f.api.cancel(q);
++    assertThat(cancellation.outcome()).isEqualTo(Outcome.CANCELLED);
++    assertThat(f.api.deliver(q)).isEqualTo(cancellation);
++    assertThat(f.api.target(kind, q.targetId()).orElseThrow().stock()).isEqualTo(before);
++    Request delivered = f.request(kind, 5);
++    Receipt receipt = f.api.deliver(delivered);
++    assertThat(f.api.cancel(delivered)).isEqualTo(receipt);
++    f.disband(kind);
++    f.restart();
++    assertThat(f.api.target(kind, q.targetId())).isEmpty();
++    assertThat(f.api.deliver(q)).isEqualTo(cancellation);
++    assertThat(f.api.receipt(kind, delivered.transactionId())).contains(receipt);
++  }
++
++  @ParameterizedTest
++  @EnumSource(Kind.class)
++  void lostWriteAcknowledgementFreezesOwnerUntilDurableReceiptReload(Kind kind) {
++    Request q = f.request(kind, 10);
++    int before = f.api.target(kind, q.targetId()).orElseThrow().stock();
++    f.failAfter = true;
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("uncertain");
++    assertThat(f.liveStock(kind)).isEqualTo(before);
++    Properties saved = copy(f.stored(kind));
++    assertThatThrownBy(() -> f.api.receipt(kind, q.transactionId())).hasMessageContaining("reload");
++    assertThatThrownBy(() -> f.normalResupply(kind)).hasMessageContaining("reload");
++    f.save();
++    assertThat(f.stored(kind)).isEqualTo(saved);
++    f.failAfter = false;
++    f.restart();
++    assertThat(f.api.receipt(kind, q.transactionId()).orElseThrow().outcome())
++        .isEqualTo(Outcome.DELIVERED);
++    assertThat(f.api.deliver(q).after()).isEqualTo(before + 10);
++    assertThat(f.api.target(kind, q.targetId()).orElseThrow().stock()).isEqualTo(before + 10);
++  }
++
++  @ParameterizedTest
++  @EnumSource(Kind.class)
++  void failedWriteBeforeCommitCanBeCancelledOnlyAfterReloadProvesNoReceipt(Kind kind) {
++    Request q = f.request(kind, 10);
++    int before = f.liveStock(kind);
++    Properties saved = copy(f.stored(kind));
++    f.failBefore = true;
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("uncertain");
++    assertThat(f.stored(kind)).isEqualTo(saved);
++    f.failBefore = false;
++    f.restart();
++    assertThat(f.api.receipt(kind, q.transactionId())).isEmpty();
++    assertThat(f.api.cancel(q).outcome()).isEqualTo(Outcome.CANCELLED);
++    assertThat(f.api.deliver(q).outcome()).isEqualTo(Outcome.CANCELLED);
++    assertThat(f.liveStock(kind)).isEqualTo(before);
++  }
++
++  @ParameterizedTest
++  @EnumSource(Kind.class)
++  void realOwnerFilesReloadLostAcknowledgementAndNeverRecoverAnOlderReceiptSet(Kind kind)
++      throws Exception {
++    f.useRealStorage(directory);
++    Request q = f.request(kind, 10);
++    int before = f.liveStock(kind);
++    f.failAfter = true;
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("uncertain");
++    f.failAfter = false;
++    f.restart();
++    assertThat(f.api.deliver(q).after()).isEqualTo(before + 10);
++    assertThat(f.liveStock(kind)).isEqualTo(before + 10);
++    f.consume(kind, 3);
++    f.save();
++    f.backing.stop();
++    f.restartWithoutSaving();
++    assertThat(f.api.deliver(q).outcome()).isEqualTo(Outcome.DELIVERED);
++    assertThat(f.liveStock(kind)).isEqualTo(before + 7);
++    Path file = directory.resolve(kind == Kind.ARMY ? "army/armies.dat" : "siege/sieges.dat");
++    byte[] current = Files.readAllBytes(file);
++    Files.writeString(file, "truncated=true\n");
++    f.restartWithoutSaving();
++    assertThatThrownBy(() -> f.api.receipt(kind, q.transactionId())).hasMessageContaining("reload");
++    f.save();
++    f.backing.stop();
++    assertThat(Files.readString(file)).isEqualTo("truncated=true\n");
++    Files.write(file, current);
++    f.restartWithoutSaving();
++    assertThat(f.api.receipt(kind, q.transactionId()).orElseThrow().outcome())
++        .isEqualTo(Outcome.DELIVERED);
++    assertThat(f.liveStock(kind)).isEqualTo(before + 7);
++  }
++
++  @ParameterizedTest
++  @EnumSource(Kind.class)
++  void unavailablePersistenceCannotAcknowledgeDeliveryOrCancellation(Kind kind) {
++    Request q = f.request(kind, 10);
++    Properties old = copy(f.stored(kind));
++    f.save();
++    f.start(false);
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("Durable");
++    assertThatThrownBy(() -> f.api.cancel(q)).hasMessageContaining("Durable");
++    assertThat(f.stored(kind)).isEqualTo(old);
++  }
++
++  @ParameterizedTest
++  @EnumSource(Kind.class)
++  void lostFounderAuthorityDoesNotHideHistoryOrAllowAnotherCommit(Kind kind) {
++    Request q = f.request(kind, 10);
++    Receipt receipt = f.api.deliver(q);
++    when(f.nations.isFounder(f.actor, f.nationId)).thenReturn(false);
++    assertThat(f.api.receipt(kind, q.transactionId())).contains(receipt);
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("founder");
++    assertThatThrownBy(() -> f.api.cancel(q)).hasMessageContaining("founder");
++  }
++
++  @ParameterizedTest
++  @EnumSource(Kind.class)
++  void currentFounderMembershipDepotClaimsAndLoadedWorldAreRequired(Kind kind) {
++    Request q = f.request(kind, 10);
++    Properties original = copy(f.stored(kind));
++    when(f.nations.isFounder(f.actor, f.nationId)).thenReturn(false);
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("founder");
++    when(f.nations.isFounder(f.actor, f.nationId)).thenReturn(true);
++    when(f.nations.nationOf(f.actor)).thenReturn(Optional.empty());
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("founder");
++    when(f.nations.nationOf(f.actor)).thenReturn(Optional.of(f.nation));
++    when(f.city.hasClaim("test", 0, 0)).thenReturn(false);
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("claims");
++    when(f.city.hasClaim("test", 0, 0)).thenReturn(true);
++    when(f.nations.claimAt("test", 0, 0)).thenReturn(Optional.empty());
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("claims");
++    when(f.nations.claimAt("test", 0, 0)).thenReturn(Optional.of(f.claim));
++    when(f.world.isChunkLoaded(0, 0)).thenReturn(false);
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("unavailable");
++    when(f.world.isChunkLoaded(0, 0)).thenReturn(true);
++    when(f.cities.getCity(f.cityId)).thenReturn(Optional.empty());
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("ownership");
++    assertThat(f.stored(kind)).isEqualTo(original);
++    when(f.server.isPrimaryThread()).thenReturn(false);
++    assertThatThrownBy(() -> f.api.receipt(kind, q.transactionId()))
++        .hasMessageContaining("main thread");
++    when(f.server.isPrimaryThread()).thenReturn(true);
++  }
++
++  @ParameterizedTest
++  @EnumSource(Kind.class)
++  void movementAndCapacityCannotSilentlyDiscardOrRedirectInputs(Kind kind) {
++    Request q = f.request(kind, 80);
++    Properties original = copy(f.stored(kind));
++    assertThatThrownBy(() -> f.api.deliver(q)).hasMessageContaining("capacity");
++    Request frozen = f.request(kind, 10);
++    if (kind == Kind.ARMY) f.army.moveTo(new Location(f.world, 9, 80, 8));
++    else f.siege.moveTo(new Location(f.world, 9, 80, 8));
++    assertThatThrownBy(() -> f.api.deliver(frozen)).hasMessageContaining("position");
++    assertThat(f.stored(kind)).isEqualTo(original);
++  }
++
++  @ParameterizedTest
++  @EnumSource(Kind.class)
++  void malformedReceiptsFailClosedAndCannotBeOverwrittenAtShutdown(Kind kind) {
++    Request q = f.request(kind, 10);
++    f.api.deliver(q);
++    Properties data = f.stored(kind);
++    data.setProperty(
++        MilitarySupplyLedger.KEY,
++        data.getProperty(MilitarySupplyLedger.KEY).replace("\"schema\":1", "\"schema\":2"));
++    Properties corrupt = copy(data);
++    f.restartWithoutSaving();
++    assertThatThrownBy(() -> f.api.receipt(kind, q.transactionId())).hasMessageContaining("reload");
++    f.save();
++    assertThat(f.stored(kind)).isEqualTo(corrupt);
++  }
++
++  @ParameterizedTest
++  @EnumSource(Kind.class)
++  void unloadedOrRecreatedWorldNeverRelocatesUnitsAndKeepsOriginalRecords(Kind kind) {
++    Request q = f.request(kind, 10);
++    Receipt receipt = f.api.deliver(q);
++    f.save();
++    String key = q.targetId().toString(), original = f.stored(kind).getProperty(key);
++    f.bukkit.when(() -> Bukkit.getWorld("test")).thenReturn(null);
++    f.restartWithoutSaving();
++    assertThat(f.api.target(kind, q.targetId())).isEmpty();
++    assertThat(f.api.receipt(kind, q.transactionId())).contains(receipt);
++    f.save();
++    assertThat(f.stored(kind).getProperty(key)).isEqualTo(original);
++    f.bukkit.when(() -> Bukkit.getWorld("test")).thenReturn(f.world);
++    when(f.world.getUID()).thenReturn(UUID.randomUUID());
++    f.restartWithoutSaving();
++    assertThat(f.api.target(kind, q.targetId())).isEmpty();
++    f.save();
++    assertThat(f.stored(kind).getProperty(key)).isEqualTo(original);
++    when(f.world.getUID()).thenReturn(f.worldId);
++    f.restartWithoutSaving();
++    assertThat(f.api.target(kind, q.targetId()).orElseThrow().stock()).isEqualTo(receipt.after());
++  }
++
++  @Test
++  void siegeObjectiveUsesDetachedCoreWallAndAmmoEvidence() {
++    WallData wall =
++        f.sieges.createWall(
++            new Location(f.world, 12, 80, 8), UUID.randomUUID(), WallType.values()[0]);
++    f.siege.deploy(new Location(f.world, 8, 80, 8));
++    f.siege.completeDeployment();
++    f.siege.setSiegeTarget(wall.id());
++    var first = f.api.siegeContext(f.siegeId).orElseThrow();
++    assertThat(first.deployed()).isTrue();
++    assertThat(first.wall().orElseThrow().id()).isEqualTo(wall.id());
++    int before = first.wall().orElseThrow().health();
++    wall.takeDamage(1);
++    f.siege.useAmmunition(2);
++    var second = f.api.siegeContext(f.siegeId).orElseThrow();
++    assertThat(first.wall().orElseThrow().health()).isEqualTo(before);
++    assertThat(second.wall().orElseThrow().health()).isLessThan(before);
++    assertThat(first.unit().stock()).isEqualTo(second.unit().stock() + 2);
++  }
++
++  @Test
++  void asynchronousSiegeAutosaveFinishesBeforeAReceiptSnapshotCanCommit() throws Exception {
++    Request q = f.request(Kind.SIEGE, 10);
++    java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
++    java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
++    java.util.concurrent.CountDownLatch attempted = new java.util.concurrent.CountDownLatch(1);
++    doAnswer(
++            i -> {
++              if (i.getArgument(1).equals("sieges.dat")) {
++                entered.countDown();
++                if (!release.await(5, java.util.concurrent.TimeUnit.SECONDS))
++                  throw new IllegalStateException("test save timeout");
++              }
++              f.disk.put(i.getArgument(0) + "/" + i.getArgument(1), copy(i.getArgument(2)));
++              return null;
++            })
++        .when(f.persistence)
++        .saveProperties(anyString(), anyString(), any());
++    CompletableFuture<Void> autosave = CompletableFuture.runAsync(f.sieges::saveAll);
++    assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
++    CompletableFuture<Receipt> supply =
++        CompletableFuture.supplyAsync(
++            () -> {
++              attempted.countDown();
++              return f.sieges.commitPhysicalSupply(q, false);
++            });
++    assertThat(attempted.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
++    assertThat(supply).isNotDone();
++    release.countDown();
++    autosave.get(5, java.util.concurrent.TimeUnit.SECONDS);
++    Receipt receipt = supply.get(5, java.util.concurrent.TimeUnit.SECONDS);
++    f.restart();
++    assertThat(f.api.receipt(Kind.SIEGE, q.transactionId())).contains(receipt);
++    assertThat(f.liveStock(Kind.SIEGE)).isEqualTo(receipt.after());
++  }
++
++  @Test
++  void directSiegeOwnerCommitCannotBypassMainThreadOrFounderGate() {
++    Request q = f.request(Kind.SIEGE, 10);
++    when(f.nations.isFounder(f.actor, f.nationId)).thenReturn(false);
++    assertThatThrownBy(() -> f.sieges.commitPhysicalSupply(q, false))
++        .hasMessageContaining("founder");
++    when(f.server.isPrimaryThread()).thenReturn(false);
++    assertThatThrownBy(() -> f.sieges.commitPhysicalSupply(q, true))
++        .hasMessageContaining("main thread");
++    when(f.server.isPrimaryThread()).thenReturn(true);
++  }
++
++  @Test
++  void duplicateJsonAndReceiptKeysAreRejected() {
++    Request q = f.request(Kind.ARMY, 10);
++    f.api.deliver(q);
++    String saved = f.stored(Kind.ARMY).getProperty(MilitarySupplyLedger.KEY);
++    for (String malformed :
++        List.of(
++            saved.replace("\"schema\":1", "\"schema\":1,\"schema\":1"),
++            saved.replace("\"schema\":1", "\"schema\":1,\"unknown\":0"),
++            saved.replace("\"units\":10", "\"units\":10.0"))) {
++      Properties p = new Properties();
++      p.setProperty(MilitarySupplyLedger.KEY, malformed);
++      MilitarySupplyLedger ledger = new MilitarySupplyLedger(Kind.ARMY);
++      assertThatThrownBy(() -> ledger.restore(p)).hasMessageContaining("restore failed");
++      assertThatThrownBy(() -> ledger.receipt(q.transactionId())).hasMessageContaining("reload");
++    }
++  }
++
++  static Properties copy(Properties value) {
++    Properties p = new Properties();
++    p.putAll(value);
++    return p;
++  }
++
++  static final class Fixture implements AutoCloseable {
++    final Plugin plugin = mock(Plugin.class);
++    final Server server = mock(Server.class);
++    final World world = mock(World.class);
++    final UUID worldId = UUID.randomUUID(), actor = UUID.randomUUID(), cityId = UUID.randomUUID();
++    final NationId nationId = NationId.of(UUID.randomUUID());
++    final Nation nation = mock(Nation.class);
++    final NationService nations = mock(NationService.class);
++    final CityService cities = mock(CityService.class);
++    final City city = mock(City.class);
++    final TerritoryClaim claim = mock(TerritoryClaim.class);
++    final TreasuryService treasury = mock(TreasuryService.class);
++    final PersistenceService persistence = mock(PersistenceService.class);
++    final Map<String, Properties> disk = new HashMap<>();
++    final MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
++    ArmyService armies;
++    SiegeServiceImpl sieges;
++    MilitarySupplyService api;
++    ArmyUnit army;
++    SiegeUnit siege;
++    UUID armyId, siegeId;
++    boolean failBefore, failAfter;
++    PersistenceService backing;
++    StarCoreScheduler storageScheduler;
++
++    Fixture() {
++      when(plugin.getServer()).thenReturn(server);
++      when(plugin.getLogger()).thenReturn(Logger.getAnonymousLogger());
++      when(server.isPrimaryThread()).thenReturn(true);
++      when(server.getScheduler()).thenReturn(mock(BukkitScheduler.class));
++      when(server.getPluginManager()).thenReturn(mock(PluginManager.class));
++      when(world.getUID()).thenReturn(worldId);
++      when(world.getName()).thenReturn("test");
++      when(world.isChunkLoaded(anyInt(), anyInt())).thenReturn(true);
++      when(server.getWorld(worldId)).thenReturn(world);
++      bukkit.when(() -> Bukkit.getWorld("test")).thenReturn(world);
++      bukkit.when(Bukkit::getWorlds).thenReturn(List.of(world));
++      when(nation.id()).thenReturn(nationId);
++      when(nations.nationById(nationId)).thenReturn(Optional.of(nation));
++      when(nations.nationOf(actor)).thenReturn(Optional.of(nation));
++      when(nations.isFounder(actor, nationId)).thenReturn(true);
++      when(city.nationId()).thenReturn(nationId);
++      when(city.hasClaim("test", 0, 0)).thenReturn(true);
++      when(cities.getCity(cityId)).thenReturn(Optional.of(city));
++      when(claim.ownerId()).thenReturn(nationId.toString());
++      when(nations.claimAt("test", 0, 0)).thenReturn(Optional.of(claim));
++      when(treasury.balance(nationId)).thenReturn(new BigDecimal("1000000"));
++      when(treasury.withdraw(eq(nationId), any())).thenReturn(true);
++      doAnswer(
++              i -> {
++                if (backing != null)
++                  backing.enableReceiptProtection(i.getArgument(0), i.getArgument(1));
++                return null;
++              })
++          .when(persistence)
++          .enableReceiptProtection(anyString(), anyString());
++      when(persistence.loadProperties(anyString(), anyString()))
++          .thenAnswer(
++              i ->
++                  backing == null
++                      ? copy(
++                          disk.getOrDefault(
++                              i.getArgument(0) + "/" + i.getArgument(1), new Properties()))
++                      : backing.loadProperties(i.getArgument(0), i.getArgument(1)));
++      when(persistence.savePropertiesAsync(anyString(), anyString(), any()))
++          .thenAnswer(
++              i -> {
++                if (failBefore)
++                  return CompletableFuture.failedFuture(new IllegalStateException("disk full"));
++                if (backing == null)
++                  disk.put(i.getArgument(0) + "/" + i.getArgument(1), copy(i.getArgument(2)));
++                else
++                  backing
++                      .savePropertiesAsync(i.getArgument(0), i.getArgument(1), i.getArgument(2))
++                      .join();
++                return failAfter
++                    ? CompletableFuture.failedFuture(
++                        new IllegalStateException("lost acknowledgement"))
++                    : CompletableFuture.completedFuture(null);
++              });
++      doAnswer(
++              i -> {
++                if (backing == null)
++                  disk.put(i.getArgument(0) + "/" + i.getArgument(1), copy(i.getArgument(2)));
++                else backing.saveProperties(i.getArgument(0), i.getArgument(1), i.getArgument(2));
++                return null;
++              })
++          .when(persistence)
++          .saveProperties(anyString(), anyString(), any());
++      start();
++      army =
++          armies.createArmy(nationId.value(), ArmyType.INFANTRY, 10, new Location(world, 8, 80, 8));
++      siege =
++          sieges.createSiege(
++              nationId.value(), SiegeType.values()[0], 10, new Location(world, 8, 80, 8));
++      armyId = army.id();
++      siegeId = siege.id();
++      army.consumeSupply(60);
++      siege.useAmmunition(20);
++      save();
++    }
++
++    void start() {
++      start(true);
++    }
++
++    void start(boolean durable) {
++      armies =
++          new ArmyService(
++              plugin,
++              nations,
++              treasury,
++              new BattleCalculator(null),
++              mock(MessageService.class),
++              ArmyService.ArmyConfig.defaults(),
++              durable ? persistence : null);
++      sieges =
++          new SiegeServiceImpl(
++              plugin,
++              nations,
++              treasury,
++              SiegeService.SiegeConfig.defaults(),
++              Map.of(),
++              mock(MessageService.class),
++              durable ? persistence : null,
++              () -> cities);
++      api = new MilitarySupplyServiceImpl(plugin, nations, armies, () -> cities, () -> sieges);
++    }
++
++    void useRealStorage(Path directory) {
++      save();
++      JavaPlugin storagePlugin = mock(JavaPlugin.class);
++      when(storagePlugin.getDataFolder()).thenReturn(directory.toFile());
++      when(storagePlugin.getLogger()).thenReturn(Logger.getAnonymousLogger());
++      storageScheduler = new StarCoreScheduler(storagePlugin, 1, 1);
++      backing = new PersistenceService(storagePlugin, storageScheduler);
++      backing.start();
++      disk.forEach(
++          (key, value) -> {
++            String[] path = key.split("/", 2);
++            backing.saveProperties(path[0], path[1], value);
++          });
++      restartWithoutSaving();
++    }
++
++    void save() {
++      armies.shutdown();
++      sieges.saveAll();
++    }
++
++    void restart() {
++      save();
++      restartWithoutSaving();
++    }
++
++    void restartWithoutSaving() {
++      start();
++      try {
++        army = armies.getArmy(armyId).orElse(null);
++      } catch (IllegalStateException unavailable) {
++        army = null;
++      }
++      try {
++        siege = sieges.getSiege(siegeId).orElse(null);
++      } catch (IllegalStateException unavailable) {
++        siege = null;
++      }
++    }
++
++    Request request(Kind kind, int amount) {
++      Target t = api.target(kind, kind == Kind.ARMY ? armyId : siegeId).orElseThrow();
++      return new Request(
++          "test:" + UUID.randomUUID(),
++          actor,
++          nationId,
++          cityId,
++          cityId,
++          kind,
++          t.id(),
++          t.createdAt(),
++          t.position(),
++          amount,
++          "physical test supplies");
++    }
++
++    Request withUnits(Request q, int units) {
++      return new Request(
++          q.transactionId(),
++          q.actor(),
++          q.nation(),
++          q.sourceCity(),
++          q.depotCity(),
++          q.kind(),
++          q.targetId(),
++          q.targetCreatedAt(),
++          q.destination(),
++          units,
++          q.description());
++    }
++
++    Properties stored(Kind kind) {
++      return disk.get(kind == Kind.ARMY ? "army/armies.dat" : "siege/sieges.dat");
++    }
++
++    void consume(Kind kind, int amount) {
++      if (kind == Kind.ARMY) army.consumeSupply(amount);
++      else siege.useAmmunition(amount);
++    }
++
++    int liveStock(Kind kind) {
++      return kind == Kind.ARMY ? army.supply() : siege.ammunition();
++    }
++
++    void normalResupply(Kind kind) {
++      if (kind == Kind.ARMY) armies.resupplyArmy(armyId);
++      else sieges.reloadSiege(siegeId, 1);
++    }
++
++    void disband(Kind kind) {
++      if (kind == Kind.ARMY) armies.disbandArmy(armyId);
++      else sieges.disbandSiege(siegeId);
++    }
++
++    public void close() {
++      try {
++        armies.shutdown();
++        sieges.shutdown();
++      } finally {
++        if (backing != null) backing.stop();
++        if (storageScheduler != null) storageScheduler.shutdownNow();
++        bukkit.close();
++      }
++    }
++  }
++}
+diff --git a/src/test/java/dev/starcore/starcore/module/army/siege/SiegeModuleBootTest.java b/src/test/java/dev/starcore/starcore/module/army/siege/SiegeModuleBootTest.java
+new file mode 100644
+index 00000000..722af5a9
+--- /dev/null
++++ b/src/test/java/dev/starcore/starcore/module/army/siege/SiegeModuleBootTest.java
+@@ -0,0 +1,102 @@
++package dev.starcore.starcore.module.army.siege;
++
++import static org.assertj.core.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++import dev.starcore.starcore.core.StarCoreContext;
++import dev.starcore.starcore.core.module.*;
++import dev.starcore.starcore.core.module.ModuleLayer;
++import dev.starcore.starcore.core.service.ServiceRegistry;
++import dev.starcore.starcore.foundation.message.MessageService;
++import dev.starcore.starcore.module.army.siege.model.SiegeType;
++import dev.starcore.starcore.module.nation.NationService;
++import dev.starcore.starcore.module.nation.model.NationId;
++import dev.starcore.starcore.module.treasury.TreasuryService;
++import java.math.BigDecimal;
++import java.util.List;
++import java.util.UUID;
++import java.util.logging.Logger;
++import org.bukkit.Location;
++import org.bukkit.Server;
++import org.bukkit.World;
++import org.bukkit.configuration.file.YamlConfiguration;
++import org.bukkit.event.HandlerList;
++import org.bukkit.plugin.PluginManager;
++import org.bukkit.plugin.java.JavaPlugin;
++import org.bukkit.scheduler.BukkitScheduler;
++import org.junit.jupiter.api.Test;
++
++class SiegeModuleBootTest {
++  @Test
++  void moduleGraphLoadsTreasuryBeforeSiegeAndCreationUsesThatService() {
++    ServiceRegistry registry = new ServiceRegistry();
++    StarCoreContext context = context(registry);
++    TreasuryService treasury = mock(TreasuryService.class);
++    when(treasury.balance(any())).thenReturn(new BigDecimal("50000"));
++    when(treasury.withdraw(any(), any())).thenReturn(true);
++    ModuleManager manager = new ModuleManager(Logger.getAnonymousLogger(), registry);
++    manager.register(new SiegeModule());
++    manager.register(dependency("economy", () -> {}));
++    manager.register(
++        dependency(
++            "nation", () -> registry.register(NationService.class, mock(NationService.class))));
++    manager.register(
++        dependency("treasury", () -> registry.register(TreasuryService.class, treasury)));
++    manager.enableAll(context);
++    try {
++      World world = mock(World.class);
++      when(world.getName()).thenReturn("world");
++      when(world.getUID()).thenReturn(UUID.randomUUID());
++      UUID nation = UUID.randomUUID();
++      var unit =
++          registry
++              .require(SiegeService.class)
++              .createSiege(nation, SiegeType.BALLISTA, 10, new Location(world, 0, 81, 0));
++      assertThat(unit.nationId()).isEqualTo(nation);
++      verify(treasury)
++          .withdraw(
++              new NationId(nation),
++              BigDecimal.valueOf(SiegeType.BALLISTA.constructionCost() + 500));
++    } finally {
++      try (var ignored = mockStatic(HandlerList.class)) {
++        manager.disableAll(context);
++      }
++    }
++  }
++
++  @Test
++  void missingTreasuryRejectsEnableBeforePublishingAnUnusableSiegeService() {
++    ServiceRegistry registry = new ServiceRegistry();
++    registry.register(NationService.class, mock(NationService.class));
++    assertThatThrownBy(() -> new SiegeModule().enable(context(registry)))
++        .isInstanceOf(IllegalStateException.class);
++    assertThat(registry.find(SiegeService.class)).isEmpty();
++  }
++
++  private static StarCoreContext context(ServiceRegistry registry) {
++    JavaPlugin plugin = mock(JavaPlugin.class);
++    Server server = mock(Server.class);
++    when(plugin.getServer()).thenReturn(server);
++    when(plugin.getLogger()).thenReturn(Logger.getAnonymousLogger());
++    when(plugin.getConfig()).thenReturn(new YamlConfiguration());
++    when(server.getScheduler()).thenReturn(mock(BukkitScheduler.class));
++    when(server.getPluginManager()).thenReturn(mock(PluginManager.class));
++    registry.register(MessageService.class, mock(MessageService.class));
++    StarCoreContext context = mock(StarCoreContext.class);
++    when(context.plugin()).thenReturn(plugin);
++    when(context.serviceRegistry()).thenReturn(registry);
++    return context;
++  }
++
++  private static StarCoreModule dependency(String id, Runnable enable) {
++    return new StarCoreModule() {
++      public ModuleMetadata metadata() {
++        return new ModuleMetadata(id, id, ModuleLayer.MODULE, List.of(), List.of(), "boot fixture");
++      }
++
++      public void enable(StarCoreContext context) {
++        enable.run();
++      }
++    };
++  }
++}
+diff --git a/src/test/java/dev/starcore/starcore/module/war/SupplyContextSnapshotTest.java b/src/test/java/dev/starcore/starcore/module/war/SupplyContextSnapshotTest.java
+new file mode 100644
+index 00000000..88a3e507
+--- /dev/null
++++ b/src/test/java/dev/starcore/starcore/module/war/SupplyContextSnapshotTest.java
+@@ -0,0 +1,89 @@
++package dev.starcore.starcore.module.war;
++
++import static org.assertj.core.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++import dev.starcore.starcore.module.nation.model.NationId;
++import dev.starcore.starcore.war.*;
++import java.util.*;
++import java.util.logging.Logger;
++import org.bukkit.*;
++import org.bukkit.plugin.Plugin;
++import org.junit.jupiter.api.Test;
++
++class SupplyContextSnapshotTest {
++  @Test
++  void capturesDetachedAuthorityAndTracksDisruptionCeasefireAndControl() {
++    Fixture f = new Fixture();
++    var first = f.service.supplyContext(f.line.id()).orElseThrow();
++    assertThat(first.combatAllowed()).isTrue();
++    assertThat(first.disrupted()).isFalse();
++    assertThat(first.controller()).isEqualTo(f.defender);
++    assertThat(first.attackers()).containsExactly(f.attacker);
++    assertThatThrownBy(() -> first.attackers().add(NationId.random()))
++        .isInstanceOf(UnsupportedOperationException.class);
++    f.war.addAlly(NationId.random(), true);
++    f.service.disruptSupplyLine(f.line.id(), f.attacker);
++    f.field.changeController(f.attacker);
++    f.war.ceasefire();
++    var second = f.service.supplyContext(f.line.id()).orElseThrow();
++    assertThat(second.attackers()).hasSize(2);
++    assertThat(second.disrupted()).isTrue();
++    assertThat(second.combatAllowed()).isFalse();
++    assertThat(second.controller()).isEqualTo(f.attacker);
++    assertThat(first.attackers()).hasSize(1);
++    assertThat(first.disrupted()).isFalse();
++    assertThat(first.combatAllowed()).isTrue();
++    assertThat(first.controller()).isEqualTo(f.defender);
++    verify(f.world, never()).getChunkAt(anyInt(), anyInt());
++  }
++
++  @Test
++  void unknownLineMissingWarWrongWorldAndAsyncCaptureCannotGrantAuthority() {
++    Fixture f = new Fixture();
++    assertThat(f.service.supplyContext(UUID.randomUUID())).isEmpty();
++    when(f.server.getWorld(f.world.getUID())).thenReturn(null);
++    assertThatThrownBy(() -> f.service.supplyContext(f.line.id()))
++        .hasMessageContaining("world identity");
++    when(f.wars.getWar(f.war.id())).thenReturn(Optional.empty());
++    assertThat(f.service.supplyContext(f.line.id())).isEmpty();
++    when(f.server.isPrimaryThread()).thenReturn(false);
++    assertThatThrownBy(() -> f.service.supplyContext(f.line.id()))
++        .hasMessageContaining("main thread");
++  }
++
++  static class Fixture {
++    final NationId attacker = NationId.random(), defender = NationId.random();
++    final Plugin plugin = mock(Plugin.class);
++    final Server server = mock(Server.class);
++    final World world = mock(World.class);
++    final WarServiceImpl wars = mock(WarServiceImpl.class);
++    final War war = War.declare("actual war", attacker, defender, WarGoal.TERRITORIAL);
++    final BattlefieldService service;
++    final Battlefield field;
++    final SupplyLine line;
++
++    Fixture() {
++      when(plugin.getServer()).thenReturn(server);
++      when(plugin.getLogger()).thenReturn(Logger.getAnonymousLogger());
++      when(server.isPrimaryThread()).thenReturn(true);
++      when(world.getUID()).thenReturn(UUID.randomUUID());
++      when(world.getName()).thenReturn("field");
++      when(server.getWorld(world.getUID())).thenReturn(world);
++      war.start();
++      when(wars.getWar(war.id())).thenReturn(Optional.of(war));
++      service = new BattlefieldService(plugin, wars);
++      field =
++          service.createBattlefield(
++              war.id(), "field", new Location(world, 16, 80, 8), 64, defender);
++      line =
++          service.createSupplyLine(
++              war.id(),
++              field.id(),
++              "supply",
++              new Location(world, 8, 80, 8),
++              new Location(world, 24, 80, 8),
++              100);
++    }
++  }
++}
+--
+2.43.0
